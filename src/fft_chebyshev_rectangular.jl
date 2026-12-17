@@ -113,7 +113,7 @@ function LinearAlgebra.mul!(
     xr = _as_real_matrix(T, x)
     yr = _as_real_matrix(T, y)
     @no_escape begin
-        complex_buffer = @alloc(Complex{T}, p.M, p.N)
+        complex_buffer = _aligned_matrix(@alloc_ptr(_aligned_nbytes(Complex{T}, p.M, p.N)), Complex{T}, p.M, p.N)
         _mul!(yr, p.square_plan, xr, complex_buffer)
         nothing
     end
@@ -136,7 +136,7 @@ function LinearAlgebra.mul!(
     xr = _as_real_matrix(T, x)
     yr = _as_real_matrix(T, y)
     @no_escape begin
-        complex_buffer = @alloc(Complex{T}, p.M, p.N)
+        complex_buffer = _aligned_matrix(@alloc_ptr(_aligned_nbytes(Complex{T}, p.M, p.N)), Complex{T}, p.M, p.N)
         _mul!(yr, p.square_plan, xr, complex_buffer)
         nothing
     end

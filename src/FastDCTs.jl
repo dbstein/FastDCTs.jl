@@ -16,6 +16,7 @@ using ForwardDiff
 using Bumper
 using FFTW
 using JLD2
+using UnsafeArrays: UnsafeArray
 
 include("lazy_cache.jl")
 include("fftw_plan_types.jl")

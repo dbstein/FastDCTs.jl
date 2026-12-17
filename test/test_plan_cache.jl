@@ -19,7 +19,7 @@ function test_plan_cache()
         @test (p0.flags, p0.num_threads, p0.ordering) == (FFTW.ESTIMATE, 1, :increasing)
         @test (p1.flags, p2.num_threads, p3.ordering) == (FFTW.MEASURE, 2, :decreasing)
         fftw_plan = hasproperty(p1.plan, :flags) ? p1.plan : p1.plan.p      # inverse: inside a ScaledPlan
-        @test fftw_plan.flags == FFTW.MEASURE | FFTW.UNALIGNED               # what FFTW was given
+        @test fftw_plan.flags == FFTW.MEASURE                                # what FFTW was given
         @test p1 * x ≈ p0 * x && p2 * x ≈ p0 * x
     end
 

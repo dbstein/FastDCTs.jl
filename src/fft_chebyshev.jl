@@ -32,7 +32,7 @@ struct PlannedDCT{T, PT, ET}
     M::Int
     dct_type::Symbol
     ordering::Symbol     # :increasing or :decreasing (Chebyshev kinds), :none (DCT kinds)
-    flags::UInt32        # FFTW planner flags as requested (UNALIGNED is always added)
+    flags::UInt32        # FFTW planner flags
     num_threads::Int
 end
 
@@ -51,7 +51,7 @@ struct PlannedIDCT{T, PT, ET}
     M::Int
     dct_type::Symbol
     ordering::Symbol     # :increasing or :decreasing (Chebyshev kinds), :none (DCT kinds)
-    flags::UInt32        # FFTW planner flags as requested (UNALIGNED is always added)
+    flags::UInt32        # FFTW planner flags
     num_threads::Int
 end
 
@@ -168,8 +168,7 @@ Arguments:
 - `ordering`: for the Chebyshev kinds, the order of the nodes: `:increasing` (the default)
   or `:decreasing` (x_j = cos((2j-1)π/2N), j = 1..N). See `chebyshev_points`.
   Not accepted by the DCT kinds.
-- `flags`: FFTW planner flags (default `FFTW.ESTIMATE`). `FFTW.UNALIGNED` is always
-  OR'd in because plans are applied to Bumper-allocated buffers with unpredictable alignment.
+- `flags`: FFTW planner flags (default `FFTW.ESTIMATE`)
 - `num_threads`: FFTW threads (default 1)
 - `kwargs...`: forwarded to `plan_fft!` / `plan_ifft!` (e.g. `timelimit`)
 
@@ -211,14 +210,41 @@ function _build_plan(
     _check_plan_args(T, ET, N)
     ordering = _resolve_ordering(dct_type, ordering)
     M = sizeof(ET) ÷ sizeof(T)
-    # Always set UNALIGNED: plans are applied to Bumper-allocated UnsafeArrays
-    # whose alignment may differ from the planning array.
-    plan = plan_func(zeros(Complex{T}, M, N), 2; num_threads, flags=UInt32(flags) | FFTW.UNALIGNED, kwargs...)
+    # Plan on an array with the alignment of the scratch buffers it will be applied to
+    # (a plain Array may be only 16-byte aligned): see "Aligned scratch buffers" below.
+    store = Vector{UInt8}(undef, _aligned_nbytes(Complex{T}, M, N))
+    plan = GC.@preserve store begin
+        A = _aligned_matrix(pointer(store), Complex{T}, M, N)
+        fill!(A, zero(Complex{T}))
+        plan_func(A, 2; num_threads, flags=UInt32(flags), kwargs...)
+    end
     scaled_twiddles = get_scaled_twiddles(N, T, Val(dct_type), ordering)
     return P{T, typeof(plan), ET}(plan, scaled_twiddles, N, M, dct_type, ordering, UInt32(flags), Int(num_threads))
 end
 
 # Construction functions for the planned transforms
+################################################################################
+
+################################################################################
+# Aligned scratch buffers
+#
+# FFTW uses its SIMD codelets only on arrays aligned like the array a plan was made on;
+# a plan made with FFTW.UNALIGNED accepts any alignment but is 1.5-3× slower. Bumper
+# allocates without alignment, so the scratch buffers are aligned by hand: _ALIGN - 1
+# extra bytes are allocated and the matrix starts at the first aligned address. Plans
+# are made on a matrix aligned the same way, so their recorded alignment always matches.
+
+const _ALIGN = 64   # bytes: covers FFTW's SSE2 (16), AVX (32) and AVX-512 (64) requirements
+
+# bytes to allocate for an aligned M×N matrix of eltype C
+@inline _aligned_nbytes(::Type{C}, M::Int, N::Int) where C = M * N * sizeof(C) + _ALIGN - 1
+# the M×N matrix of eltype C at the first _ALIGN-aligned address at or after ptr
+@inline function _aligned_matrix(ptr::Ptr, ::Type{C}, M::Int, N::Int) where C
+    address = (UInt(ptr) + UInt(_ALIGN - 1)) & ~UInt(_ALIGN - 1)
+    return UnsafeArray(Ptr{C}(address), (M, N))
+end
+
+# Aligned scratch buffers
 ################################################################################
 
 ################################################################################
@@ -384,7 +410,7 @@ function LinearAlgebra.mul!(
     xr = _as_real_matrix(T, x)
     yr = _as_real_matrix(T, y)
     @no_escape begin
-        complex_buffer = @alloc(Complex{T}, M, p.N)
+        complex_buffer = _aligned_matrix(@alloc_ptr(_aligned_nbytes(Complex{T}, M, p.N)), Complex{T}, M, p.N)
         _mul!(yr, p, xr, complex_buffer)
         nothing
     end

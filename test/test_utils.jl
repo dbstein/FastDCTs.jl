@@ -39,6 +39,9 @@ function ChebyshevVandermondeMatrix(N::Integer, ::Type{T}=Float64; ordering::Sym
     return [cos(k * acos(xi)) for xi in x, k in 0:N-1]
 end
 
-# All the Float64 numbers in a vector, flattened. Use to compare vectors of Duals:
+# All the floats in a vector, flattened. Use to compare vectors of Duals:
 # ≈ on Duals compares only their values, not their partials.
-flat(v) = collect(reinterpret(Float64, collect(v)))
+flat(v) = collect(reinterpret(basefloat(eltype(v)), collect(v)))
+basefloat(::Type{T}) where T <: AbstractFloat = T
+basefloat(::Type{<:SVector{N, T}}) where {N, T} = basefloat(T)
+basefloat(::Type{<:ForwardDiff.Dual{G, T}}) where {G, T} = basefloat(T)
