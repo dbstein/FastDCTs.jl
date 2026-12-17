@@ -26,11 +26,19 @@ function myrand(::Type{T}, N::Int) where T
     return T[myrand(T) for _ in 1:N]
 end
 
-# First-kind Chebyshev nodes on [-1, 1], in increasing order
-ChebyshevTPoints(N::Integer, ::Type{T}=Float64) where T = cos.(T(π) * (2*(N:-1:1) .- 1) / (2*N))
+# First-kind Chebyshev nodes cos((2j-1)π/2N) on [-1, 1], in increasing (default)
+# or decreasing order; computed independently of the package's chebyshev_points
+function ChebyshevTPoints(N::Integer, ::Type{T}=Float64; ordering::Symbol=:increasing) where T
+    x = cos.(T(π) * (2*(1:N) .- 1) / (2*N))
+    return ordering === :increasing ? reverse(x) : x
+end
 
 # V[i, k+1] = T_k(x_i) on the nodes above, so that V * f̂ = f
-function ChebyshevVandermondeMatrix(N::Integer, ::Type{T}=Float64) where T
-    x = ChebyshevTPoints(N, T)
+function ChebyshevVandermondeMatrix(N::Integer, ::Type{T}=Float64; ordering::Symbol=:increasing) where T
+    x = ChebyshevTPoints(N, T; ordering)
     return [cos(k * acos(xi)) for xi in x, k in 0:N-1]
 end
+
+# All the Float64 numbers in a vector, flattened. Use to compare vectors of Duals:
+# ≈ on Duals compares only their values, not their partials.
+flat(v) = collect(reinterpret(Float64, collect(v)))

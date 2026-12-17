@@ -42,11 +42,16 @@ end
 ################################################################################
 # Construction
 
+function _check_rectangular_sizes(N::Int, Nsmall::Int)
+    1 <= Nsmall <= N || throw(ArgumentError("need 1 ≤ Nsmall ≤ N, got Nsmall = $Nsmall, N = $N"))
+    return nothing
+end
+
 """
-    PlannedRectangularDCT(::Type{T}, ::Type{ET}, N, Nsmall; kwargs...)
+    PlannedRectangularDCT(::Type{T}, ::Type{ET}, N, Nsmall; ordering=nothing, num_threads=1, flags=FFTW.ESTIMATE)
 
 Construct a rectangular values-to-modes plan that transforms `N` values and
-returns `Nsmall` coefficients.
+returns `Nsmall` coefficients (`1 ≤ Nsmall ≤ N`). The keywords are those of `PlannedDCT`.
 """
 function PlannedRectangularDCT(
     ::Type{T},
@@ -55,17 +60,18 @@ function PlannedRectangularDCT(
     Nsmall::Int;
     kwargs...,
 ) where {T <: Real, ET}
-    @assert Nsmall <= N "Nsmall must be ≤ N"
+    _check_rectangular_sizes(N, Nsmall)
     p = getPlannedDCT(T, ET, :values2modes, N; kwargs...)
     M = sizeof(ET) ÷ sizeof(T)
     return PlannedRectangularDCT{T, typeof(p), ET}(p, N, Nsmall, M)
 end
 
 """
-    PlannedRectangularIDCT(::Type{T}, ::Type{ET}, N, Nsmall; kwargs...)
+    PlannedRectangularIDCT(::Type{T}, ::Type{ET}, N, Nsmall; ordering=nothing, num_threads=1, flags=FFTW.ESTIMATE)
 
 Construct a rectangular modes-to-values plan that transforms `Nsmall` coefficients
-(zero-padded to `N`) and returns `N` values.
+(zero-padded to `N`) and returns `N` values (`1 ≤ Nsmall ≤ N`). The keywords are those
+of `PlannedIDCT`.
 """
 function PlannedRectangularIDCT(
     ::Type{T},
@@ -74,7 +80,7 @@ function PlannedRectangularIDCT(
     Nsmall::Int;
     kwargs...,
 ) where {T <: Real, ET}
-    @assert Nsmall <= N "Nsmall must be ≤ N"
+    _check_rectangular_sizes(N, Nsmall)
     p = getPlannedIDCT(T, ET, :modes2values, N; kwargs...)
     M = sizeof(ET) ÷ sizeof(T)
     return PlannedRectangularIDCT{T, typeof(p), ET}(p, N, Nsmall, M)
@@ -85,6 +91,11 @@ end
 
 ################################################################################
 # mul! interface
+#
+# The square plan's _load! / _unload! take the narrower side as it is: values2modes
+# writes only the first Nsmall modes, modes2values reads the missing modes as zero.
+# Inputs and outputs are only indexed, so any AbstractVector works (views with
+# strides, reversed views, ranges, Bumper/UnsafeArrays).
 
 """
     mul!(y::AbstractVector, p::PlannedRectangularDCT, x::AbstractVector)
@@ -97,18 +108,13 @@ function LinearAlgebra.mul!(
     p::PlannedRectangularDCT{T, PT, ET},
     x::AbstractVector{ET},
 ) where {T <: Real, PT, ET}
-    @assert length(x) == p.N "Input vector must have length $(p.N)"
-    @assert length(y) == p.Nsmall "Output vector must have length $(p.Nsmall)"
-    M = p.M
+    length(x) == p.N || _throw_length("input", p.N, length(x))
+    length(y) == p.Nsmall || _throw_length("output", p.Nsmall, length(y))
+    xr = _as_real_matrix(T, x)
+    yr = _as_real_matrix(T, y)
     @no_escape begin
-        # Copy input into stack matrix (avoids reinterpret wrapper allocations on non-Vector)
-        xr = @alloc(T, M, p.N)
-        GC.@preserve x Base.unsafe_copyto!(Ptr{T}(pointer(xr)), Ptr{T}(pointer(x)), M * p.N)
-        full_out = @alloc(T, M, p.N)
-        complex_buffer = @alloc(Complex{T}, M, p.N)
-        _mul!(full_out, p.square_plan, xr, complex_buffer)
-        # Truncate: copy first Nsmall columns to y
-        GC.@preserve y Base.unsafe_copyto!(Ptr{T}(pointer(y)), Ptr{T}(pointer(full_out)), M * p.Nsmall)
+        complex_buffer = @alloc(Complex{T}, p.M, p.N)
+        _mul!(yr, p.square_plan, xr, complex_buffer)
         nothing
     end
     return y
@@ -125,24 +131,13 @@ function LinearAlgebra.mul!(
     p::PlannedRectangularIDCT{T, PT, ET},
     x::AbstractVector{ET},
 ) where {T <: Real, PT, ET}
-    @assert length(x) == p.Nsmall "Input vector must have length $(p.Nsmall)"
-    @assert length(y) == p.N "Output vector must have length $(p.N)"
-    M = p.M
+    length(x) == p.Nsmall || _throw_length("input", p.Nsmall, length(x))
+    length(y) == p.N || _throw_length("output", p.N, length(y))
+    xr = _as_real_matrix(T, x)
+    yr = _as_real_matrix(T, y)
     @no_escape begin
-        padded = @alloc(T, M, p.N)
-        # Copy Nsmall coefficients into first columns
-        GC.@preserve x Base.unsafe_copyto!(Ptr{T}(pointer(padded)), Ptr{T}(pointer(x)), M * p.Nsmall)
-        # Zero the padding region
-        for i in (p.Nsmall+1):p.N
-            for j in 1:M
-                @inbounds padded[j, i] = zero(T)
-            end
-        end
-        complex_buffer = @alloc(Complex{T}, M, p.N)
-        yr = @alloc(T, M, p.N)
-        _mul!(yr, p.square_plan, padded, complex_buffer)
-        # Copy result to y
-        GC.@preserve y Base.unsafe_copyto!(Ptr{T}(pointer(y)), Ptr{T}(pointer(yr)), M * p.N)
+        complex_buffer = @alloc(Complex{T}, p.M, p.N)
+        _mul!(yr, p.square_plan, xr, complex_buffer)
         nothing
     end
     return y
@@ -154,10 +149,11 @@ end
 ################################################################################
 # Allocation-Free Dict Access
 
-const RectDCT_Plan_Cache = LazyCache{Tuple{Int, Int, Int, Int}, PlannedRectangularDCT}()
+# keyed by (T, ET, N, Nsmall, ordering, num_threads, flags)
+const RectDCT_Plan_Cache = LazyCache{NTuple{7, Int}, PlannedRectangularDCT}()
 
 """
-    getPlannedRectangularDCT(T, ET, N, Nsmall; kwargs...)
+    getPlannedRectangularDCT(T, ET, N, Nsmall; ordering=nothing, num_threads=1, flags=FFTW.ESTIMATE)
 
 Retrieve or create a cached `PlannedRectangularDCT` for the given parameters.
 """
@@ -166,16 +162,21 @@ function getPlannedRectangularDCT(
     ::Type{ET},
     N::Int,
     Nsmall::Int;
-    kwargs...,
+    ordering::Union{Nothing, Symbol}=nothing,
+    num_threads::Integer=1,
+    flags::Integer=FFTW.ESTIMATE,
 ) where {T <: Real, ET}
-    return (@cached RectDCT_Plan_Cache (cache_index(T), cache_index(ET), N, Nsmall) PlannedRectangularDCT(T, ET, N, Nsmall; kwargs...)
+    ordering = _resolve_ordering(:values2modes, ordering)
+    key = (cache_index(T), cache_index(ET), N, Nsmall, cache_index(ordering), Int(num_threads), Int(flags))
+    return (@cached RectDCT_Plan_Cache key PlannedRectangularDCT(T, ET, N, Nsmall; ordering, num_threads, flags)
            )::PlannedRectangularDCT{T, PlannedDCT{T, _fftw_forward_plan_type(T), ET}, ET}
 end
 
-const RectIDCT_Plan_Cache = LazyCache{Tuple{Int, Int, Int, Int}, PlannedRectangularIDCT}()
+# keyed by (T, ET, N, Nsmall, ordering, num_threads, flags)
+const RectIDCT_Plan_Cache = LazyCache{NTuple{7, Int}, PlannedRectangularIDCT}()
 
 """
-    getPlannedRectangularIDCT(T, ET, N, Nsmall; kwargs...)
+    getPlannedRectangularIDCT(T, ET, N, Nsmall; ordering=nothing, num_threads=1, flags=FFTW.ESTIMATE)
 
 Retrieve or create a cached `PlannedRectangularIDCT` for the given parameters.
 """
@@ -184,9 +185,13 @@ function getPlannedRectangularIDCT(
     ::Type{ET},
     N::Int,
     Nsmall::Int;
-    kwargs...,
+    ordering::Union{Nothing, Symbol}=nothing,
+    num_threads::Integer=1,
+    flags::Integer=FFTW.ESTIMATE,
 ) where {T <: Real, ET}
-    return (@cached RectIDCT_Plan_Cache (cache_index(T), cache_index(ET), N, Nsmall) PlannedRectangularIDCT(T, ET, N, Nsmall; kwargs...)
+    ordering = _resolve_ordering(:modes2values, ordering)
+    key = (cache_index(T), cache_index(ET), N, Nsmall, cache_index(ordering), Int(num_threads), Int(flags))
+    return (@cached RectIDCT_Plan_Cache key PlannedRectangularIDCT(T, ET, N, Nsmall; ordering, num_threads, flags)
            )::PlannedRectangularIDCT{T, PlannedIDCT{T, _fftw_backward_plan_type(T), ET}, ET}
 end
 

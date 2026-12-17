@@ -21,8 +21,10 @@ include("lazy_cache.jl")
 include("fftw_plan_types.jl")
 include("fft_chebyshev.jl")
 include("fft_chebyshev_rectangular.jl")
+include("chebyshev_points.jl")
 
 export PlannedDCT, getPlannedDCT, PlannedIDCT, getPlannedIDCT
 export PlannedRectangularDCT, getPlannedRectangularDCT, PlannedRectangularIDCT, getPlannedRectangularIDCT
+export chebyshev_points
 
 end # module FastDCTs

@@ -35,14 +35,14 @@ function test_fft_chebyshev()
 
         # :typeIII matches FFTW's DCT-III (scalar Float64 only)
         p_fftw    = plan_idct(f̂; num_threads=1, flags=FFTW.ESTIMATE)
-        p_typeIII = PlannedDCT(Float64, Float64, :typeIII, N; num_threads=1, flags=FFTW.ESTIMATE)
+        p_typeIII = PlannedIDCT(Float64, Float64, :typeIII, N; num_threads=1, flags=FFTW.ESTIMATE)
         @test p_fftw * f̂ ≈ p_typeIII * f̂
 
         # :modes2values matches Vandermonde for all element types
         V = ChebyshevVandermondeMatrix(N)
         for ET in (Float64, SVector{3, Float64}, DT, SVector{8, DT})
             f̂_ET  = myrand(ET, N)
-            p_m2v = PlannedDCT(Float64, ET, :modes2values, N; flags=FFTW.ESTIMATE)
+            p_m2v = PlannedIDCT(Float64, ET, :modes2values, N; flags=FFTW.ESTIMATE)
             @test V * f̂_ET ≈ p_m2v * f̂_ET
         end
     end
