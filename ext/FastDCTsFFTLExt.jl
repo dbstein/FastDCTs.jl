@@ -12,6 +12,17 @@
 # 3. scatter: one kernel copies the results into the destination (forward kinds: the first n
 #    modes, scaled).
 # The ordering's signs ((-1)^k for coefficient k with :increasing points) go into the scaling.
+#
+# Gather and scatter are transposes: a segment's floats are contiguous in the source (value
+# after value), a column's in the matrix (segment after segment). Each workgroup moves one tile,
+# TS segments × TJ columns, through local memory, so that it reads and writes contiguous runs
+# of floats on both sides: M·TJ floats of each segment, M·TS of each column. (Without tiles, the
+# writes on one side came in pieces of M floats, 12 bytes for SVector{3, Float32}, and ran at
+# about half of copy speed.) The work per float is small enough to matter in Float32: each item
+# does all its loads before its stores, in unrolled code, with its index arithmetic in the class
+# table's integer type (Int32 when it fits). On an H100 the tiles alone were no faster than no
+# tiles for SVector{3, Float32}; with these changes the gather and scatter take a quarter less
+# time than without tiles.
 module FastDCTsFFTLExt
 
 using FastDCTs: FastDCTs, Segments, GPUBatchedDCTPlan, ValuesToCoefficients, CoefficientsToValues,
@@ -19,29 +30,44 @@ using FastDCTs: FastDCTs, Segments, GPUBatchedDCTPlan, ValuesToCoefficients, Coe
     _check_output_ranges
 import FFTL
 import KernelAbstractions as KA
-using KernelAbstractions: @kernel, @index, @Const
+using KernelAbstractions: @kernel, @index, @Const, @localmem, @synchronize
 using GPUArraysCore: AbstractGPUArray, AbstractGPUVector
 using LinearAlgebra: LinearAlgebra, mul!
 
 FastDCTs._backend(X::AbstractGPUArray) = KA.get_backend(X)
 
-# Rows of the class table (one column per class). Item counts are of floats; ends are
-# cumulative over the classes, so class c has items end[c-1]:end[c]-1 (0-based).
-const GATHER_END = 1    # gather items: M·S·N
-const SCATTER_END = 2   # scatter items: M·S·n (forward kinds) or M·S·N (inverse kinds)
+# Rows of the class table (one column per class). Ends are cumulative over the classes, so
+# class c has tiles end[c-1]:end[c]-1 (0-based).
+const GATHER_END = 1    # gather tiles: ⌈S/TS⌉·⌈N/TJ⌉
+const SCATTER_END = 2   # scatter tiles: ⌈S/TS⌉·⌈n/TJ⌉ (forward kinds) or ⌈S/TS⌉·⌈N/TJ⌉ (inverse)
 const BASE = 3          # where the class's matrix starts in the scratch buffers (0-based)
 const FIRST = 4         # the class's first segment in the segment table (0-based)
 const SIZE_N = 5        # N
 const SIZE_n = 6        # n
 const COUNT = 7         # S, its number of segments
 
+# Work-items per workgroup of the gather and scatter
+const GROUP = 256
+
+# A tile of the gather and scatter: TS segments × TJ columns, about 2048 floats: 32 columns
+# (fewer for values of more than 64 floats) and as many segments as fit. Its segments are runs
+# of M·TJ floats in the source or destination, its columns runs of M·TS floats in the class's
+# matrix (for SVector{3}: 96 and 63). Smaller tiles were slower, in Float32 especially.
+function _tile_shape(M::Int)
+    TJ = clamp(fld(2048, M), 1, 32)
+    return (max(1, fld(2048, M * TJ)), TJ)
+end
+
+# local memory for one tile, on every GPU backend (Metal has 32 KiB)
+const LOCAL_BYTES = 32768
+
 struct Execution{I, R, A, X, P}
     classes::I            # device, 7 × classes: the rows above
     members::I            # device, 2 × segments, by class: where their inputs and outputs start
                           # (0-based elements of the source and destination)
     scales::R             # device, 2 × classes: the scale of coefficient 0, and of the others
-    gather_items::Int
-    scatter_items::Int
+    gather_tiles::Int
+    scatter_tiles::Int
     input::A              # device scratch: the gathered inputs of all classes
     output::A             # device scratch: their DCTs
     inputs::Vector{X}     # per class: its (M·S) × N matrix in `input`
@@ -66,6 +92,9 @@ FastDCTs._gpu_batched_plan(::KA.CPU, ::Type{K}, ::Type{T}, ::Val{M}, s::Segments
 function FastDCTs._gpu_batched_plan(backend::KA.Backend, ::Type{K}, ::Type{T}, ::Val{M}, s::Segments,
                                     ordering::Symbol) where {K, T, M}
     forward = K <: ForwardKind
+    TS, TJ = _tile_shape(M)
+    M * TS * TJ * sizeof(T) <= LOCAL_BYTES ||
+        throw(ArgumentError("values of $M $T are too wide for batches on GPUs (at most $(LOCAL_BYTES ÷ sizeof(T)) floats)"))
     in_starts = forward ? s.value_starts : s.coefficient_starts
     out_starts = forward ? s.coefficient_starts : s.value_starts
     sizes = sort!(unique!(collect(zip(s.N, s.n))))
@@ -81,8 +110,8 @@ function FastDCTs._gpu_batched_plan(backend::KA.Backend, ::Type{K}, ::Type{T}, :
     gather_end = scatter_end = base = first = 0
     for (c, (N, n)) in enumerate(sizes)
         S = length(members[c])
-        gather_end += M * S * N
-        scatter_end += M * S * (forward ? n : N)
+        gather_end += cld(S, TS) * cld(N, TJ)
+        scatter_end += cld(S, TS) * cld(forward ? n : N, TJ)
         classes[:, c] .= (gather_end, scatter_end, base, first, N, n, S)
         for (i, f) in enumerate(members[c])
             table[:, first + i] .= (in_starts[f] - 1, out_starts[f] - 1)
@@ -128,16 +157,19 @@ function LinearAlgebra.mul!(Y::AbstractVector, p::GPUBatchedDCTPlan{K, T, M}, X:
     _check_input_ranges(p, length(X), rx)
     _check_output_ranges(p, length(Y), ry)
     e = p.exec
-    e.gather_items == 0 && return Y
+    e.gather_tiles == 0 && return Y
     I = eltype(e.classes)
     flip = K <: ChebyshevKind && p.ordering === :increasing
-    _gather!(p.backend, 256)(e.input, reinterpret(T, X), e.classes, e.members, e.scales,
-                             Val(M), Val(K <: InverseKind), flip, I(M ÷ rx); ndrange = e.gather_items)
+    TS, TJ = _tile_shape(M)
+    _gather!(p.backend, GROUP)(e.input, reinterpret(T, X), e.classes, e.members, e.scales,
+                               Val(M), Val(TS), Val(TJ), Val(K <: InverseKind), flip, I(M ÷ rx);
+                               ndrange = GROUP * e.gather_tiles)
     for c in eachindex(e.ffts)
         mul!(e.outputs[c], e.ffts[c], e.inputs[c])
     end
-    _scatter!(p.backend, 256)(reinterpret(T, Y), e.output, e.classes, e.members, e.scales,
-                              Val(M), Val(K <: ForwardKind), flip, I(M ÷ ry); ndrange = e.scatter_items)
+    _scatter!(p.backend, GROUP)(reinterpret(T, Y), e.output, e.classes, e.members, e.scales,
+                                Val(M), Val(TS), Val(TJ), Val(K <: ForwardKind), flip, I(M ÷ ry);
+                                ndrange = GROUP * e.scatter_tiles)
     return Y
 end
 
@@ -149,7 +181,7 @@ function _check_device_array(p::GPUBatchedDCTPlan, what::String, A::AbstractVect
     return nothing
 end
 
-# The class of item g (0-based), by the row `which` of item ends, and g's index in its class.
+# The class of tile g (0-based), by the row `which` of tile ends, and g's index in its class.
 @inline function _class_of(classes, which::Int, g)
     c = 1
     @inbounds while classes[which, c] <= g
@@ -162,56 +194,136 @@ end
 @inline _scale(scales, c, k, flip::Bool) =
     @inbounds (k == 0 ? scales[1, c] : scales[2, c]) * ifelse(flip & isodd(k), -1, 1)
 
-# Item i of class c: float m of value (or coefficient) j of the class's s-th segment, in this
-# order (m fastest), so that neighbouring items read neighbouring floats of the source.
-@kernel function _gather!(buffer, @Const(x), @Const(classes), @Const(members), @Const(scales),
-                          ::Val{M}, ::Val{inverse}, flip::Bool, E) where {M, inverse}
+# The tile of workgroup `group` (0-based) of the gather or scatter: its class c, the class's N,
+# n and S, the tile's first segment s0 and first column j0 (0-based), and its numbers of
+# segments and of columns. The class's matrix has `wide ? N : n` columns to cover.
+@inline function _tile(classes, which::Int, group, ::Val{TS}, ::Val{TJ}, wide::Bool) where {TS, TJ}
     I = eltype(classes)
-    g = (@index(Global, Linear) - 1) % I
-    c, i = _class_of(classes, GATHER_END, g)
-    @inbounds begin
-        N, n, S = classes[SIZE_N, c], classes[SIZE_n, c], classes[COUNT, c]
-        Mi = I(M)
-        m = i % Mi
-        t = i ÷ Mi
-        j = t % N
-        s = t ÷ N
-        member = classes[FIRST, c] + s + one(I)
-        to = classes[BASE, c] + s * Mi + m + j * (Mi * S) + one(I)
-        if inverse
-            v = zero(eltype(buffer))
-            if j < n
-                v = x[members[1, member] * E + j * Mi + m + one(I)] * _scale(scales, c, j, flip)
-            end
-            buffer[to] = v
-        else
-            buffer[to] = x[members[1, member] * E + j * Mi + m + one(I)]
-        end
-    end
+    c, t = _class_of(classes, which, group % I)
+    @inbounds N, n, S = classes[SIZE_N, c], classes[SIZE_n, c], classes[COUNT, c]
+    width = wide ? N : n
+    blocks = cld(width, I(TJ))
+    s0, j0 = (t ÷ blocks) * I(TS), (t % blocks) * I(TJ)
+    return c, N, n, S, s0, j0, min(I(TS), S - s0), min(I(TJ), width - j0)
 end
 
-# Item i of class c: float m of output k of the class's s-th segment (m fastest), so that
-# neighbouring items write neighbouring floats of the destination.
-@kernel function _scatter!(y, @Const(buffer), @Const(classes), @Const(members), @Const(scales),
-                           ::Val{M}, ::Val{forward}, flip::Bool, E) where {M, forward}
+# In local memory a tile is an (M·TS) × TJ matrix, laid out as in the class's matrix: float m of
+# column jl of the tile's sl-th segment at sl·M + m + M·TS·jl (0-based). Each phase below is
+# done by the GROUP work-items of a workgroup, item `item` (0-based) taking the tile's floats
+# item, item + GROUP, …; the phases recompute the tile from `group`, so nothing but the tile
+# lives across @synchronize.
+
+# Gather, phase 1: the tile's segments from the source, M·TJ contiguous floats each (the
+# columns the source has: n for inverse kinds). All of an item's loads come before its stores,
+# so that many loads are in flight at once.
+@inline function _gather_read!(tile, x, classes, members, ::Val{M}, ts::Val{TS}, tj::Val{TJ},
+                               ::Val{inverse}, E, group, item) where {M, TS, TJ, inverse}
     I = eltype(classes)
-    g = (@index(Global, Linear) - 1) % I
-    c, i = _class_of(classes, SCATTER_END, g)
-    @inbounds begin
-        N, n, S = classes[SIZE_N, c], classes[SIZE_n, c], classes[COUNT, c]
-        L = forward ? n : N
-        Mi = I(M)
-        m = i % Mi
-        t = i ÷ Mi
-        k = t % L
-        s = t ÷ L
-        member = classes[FIRST, c] + s + one(I)
-        v = buffer[classes[BASE, c] + s * Mi + m + k * (Mi * S) + one(I)]
-        if forward
-            v *= _scale(scales, c, k, flip)
+    c, N, n, S, s0, j0, ns, nj = _tile(classes, GATHER_END, group, ts, tj, true)
+    nr = clamp((inverse ? n : N) - j0, zero(I), nj)
+    @inbounds first = classes[FIRST, c] + s0 + one(I)
+    it = item % I
+    v = ntuple(@inline(k -> begin
+        sl, q = divrem(it + I((k - 1) * GROUP), I(M * TJ))
+        @inbounds sl < ns && q < I(M) * nr ?
+            x[members[1, first + sl] * E + j0 * I(M) + q + one(I)] : zero(eltype(tile))
+    end), Val(cld(M * TS * TJ, GROUP)))
+    ntuple(@inline(k -> begin
+        sl, q = divrem(it + I((k - 1) * GROUP), I(M * TJ))
+        if sl < ns && q < I(M) * nr
+            jl, m = divrem(q, I(M))
+            @inbounds tile[sl * I(M) + m + I(M * TS) * jl + one(I)] = v[k]
         end
-        y[members[2, member] * E + k * Mi + m + one(I)] = v
-    end
+        nothing
+    end), Val(cld(M * TS * TJ, GROUP)))
+    return nothing
+end
+
+# Gather, phase 2: the tile's columns into the class's matrix, M·TS contiguous floats each
+# (inverse kinds: scaled, and zero past the n coefficients).
+@inline function _gather_write!(buffer, tile, classes, scales, ::Val{M}, ts::Val{TS}, tj::Val{TJ},
+                                ::Val{inverse}, flip::Bool, group, item) where {M, TS, TJ, inverse}
+    I = eltype(classes)
+    c, N, n, S, s0, j0, ns, nj = _tile(classes, GATHER_END, group, ts, tj, true)
+    nr = clamp((inverse ? n : N) - j0, zero(I), nj)
+    @inbounds base = classes[BASE, c] + s0 * I(M) + one(I)
+    it = item % I
+    ntuple(@inline(k -> begin
+        jl, r = divrem(it + I((k - 1) * GROUP), I(M * TS))
+        if jl < nj && r < I(M) * ns
+            j = j0 + jl
+            v = jl < nr ? (@inbounds tile[r + I(M * TS) * jl + one(I)]) : zero(eltype(buffer))
+            if inverse
+                v *= _scale(scales, c, j, flip)
+            end
+            @inbounds buffer[base + r + j * (I(M) * S)] = v
+        end
+        nothing
+    end), Val(cld(M * TS * TJ, GROUP)))
+    return nothing
+end
+
+# Scatter, phase 1: the tile's columns from the class's matrix, M·TS contiguous floats each
+# (forward kinds: the first n, scaled). Loads first, as in the gather.
+@inline function _scatter_read!(tile, buffer, classes, scales, ::Val{M}, ts::Val{TS}, tj::Val{TJ},
+                                ::Val{forward}, flip::Bool, group, item) where {M, TS, TJ, forward}
+    I = eltype(classes)
+    c, N, n, S, s0, k0, ns, nk = _tile(classes, SCATTER_END, group, ts, tj, !forward)
+    @inbounds base = classes[BASE, c] + s0 * I(M) + one(I)
+    it = item % I
+    v = ntuple(@inline(i -> begin
+        kl, r = divrem(it + I((i - 1) * GROUP), I(M * TS))
+        @inbounds kl < nk && r < I(M) * ns ?
+            buffer[base + r + (k0 + kl) * (I(M) * S)] : zero(eltype(tile))
+    end), Val(cld(M * TS * TJ, GROUP)))
+    ntuple(@inline(i -> begin
+        kl, r = divrem(it + I((i - 1) * GROUP), I(M * TS))
+        if kl < nk && r < I(M) * ns
+            @inbounds tile[r + I(M * TS) * kl + one(I)] =
+                forward ? v[i] * _scale(scales, c, k0 + kl, flip) : v[i]
+        end
+        nothing
+    end), Val(cld(M * TS * TJ, GROUP)))
+    return nothing
+end
+
+# Scatter, phase 2: the tile's segments into the destination, M·TJ contiguous floats each.
+@inline function _scatter_write!(y, tile, classes, members, ::Val{M}, ts::Val{TS}, tj::Val{TJ},
+                                 ::Val{forward}, E, group, item) where {M, TS, TJ, forward}
+    I = eltype(classes)
+    c, N, n, S, s0, k0, ns, nk = _tile(classes, SCATTER_END, group, ts, tj, !forward)
+    @inbounds first = classes[FIRST, c] + s0 + one(I)
+    it = item % I
+    ntuple(@inline(i -> begin
+        sl, q = divrem(it + I((i - 1) * GROUP), I(M * TJ))
+        if sl < ns && q < I(M) * nk
+            kl, m = divrem(q, I(M))
+            @inbounds y[members[2, first + sl] * E + k0 * I(M) + q + one(I)] =
+                tile[sl * I(M) + m + I(M * TS) * kl + one(I)]
+        end
+        nothing
+    end), Val(cld(M * TS * TJ, GROUP)))
+    return nothing
+end
+
+@kernel function _gather!(buffer, @Const(x), @Const(classes), @Const(members), @Const(scales),
+                          m::Val{M}, ts::Val{TS}, tj::Val{TJ}, inverse::Val, flip::Bool, E) where {M, TS, TJ}
+    tile = @localmem eltype(buffer) (M * TS * TJ,)
+    _gather_read!(tile, x, classes, members, m, ts, tj, inverse, E,
+                  @index(Group, Linear) - 1, @index(Local, Linear) - 1)
+    @synchronize
+    _gather_write!(buffer, tile, classes, scales, m, ts, tj, inverse, flip,
+                   @index(Group, Linear) - 1, @index(Local, Linear) - 1)
+end
+
+@kernel function _scatter!(y, @Const(buffer), @Const(classes), @Const(members), @Const(scales),
+                           m::Val{M}, ts::Val{TS}, tj::Val{TJ}, forward::Val, flip::Bool, E) where {M, TS, TJ}
+    tile = @localmem eltype(y) (M * TS * TJ,)
+    _scatter_read!(tile, buffer, classes, scales, m, ts, tj, forward, flip,
+                   @index(Group, Linear) - 1, @index(Local, Linear) - 1)
+    @synchronize
+    _scatter_write!(y, tile, classes, members, m, ts, tj, forward, E,
+                    @index(Group, Linear) - 1, @index(Local, Linear) - 1)
 end
 
 end

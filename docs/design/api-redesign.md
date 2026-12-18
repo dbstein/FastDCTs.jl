@@ -279,6 +279,33 @@ many panels.
   load step could write) was 1.3–1.7× faster on the FFT part for N ≥ 128, but 1.1–1.5× slower
   for N ≤ 64 (M = 1, 3, 15). The FFT is about half the time, so roughly 10–25% overall for
   N ≥ 128, less below; an internal change, chosen per N.
+- **Faster GPU batches.** For 10⁵ fibers of `SVector{3, T}` (N from 32 to 256), the time of a
+  call, its parts, and cuFFT's real FFT of the same matrices for reference, with the tiled
+  gather and scatter (before tiling in parentheses):
+
+  | | H100, Float32 | H100, Float64 | RTX PRO 6000, Float32 | RTX PRO 6000, Float64 |
+  |---|---|---|---|---|
+  | call | 0.61 ms (0.77) | 1.03 ms (1.11) | 1.04 ms (1.21) | 2.30 ms (2.32) |
+  | gather + scatter | 0.44 ms (0.60) | 0.69 ms (0.77) | 0.64 ms (0.85) | 1.15 ms (1.17) |
+  | FFTL's DCTs | 0.17 ms | 0.34 ms | 0.37–0.40 ms | 1.15 ms |
+  | cuFFT's rfft | 0.16 ms | 0.31 ms | 0.17–0.20 ms | 1.5 ms |
+  | plain copy | 1.8–2.1 TB/s | | 1.2–1.3 TB/s | |
+
+  - Gather and scatter are transposes, now tiled through local memory, with unrolled
+    loads-then-stores and Int32 index arithmetic. In Float64 they move data at 90% of the
+    copy speed of a kernel on the H100 (80% on the RTX PRO 6000); in Float32 at 70%, where
+    the work per float still counts. On an RTX A6000 they run at copy speed in both.
+    On the H100 in Float32, tiling alone was no faster (0.60 → 0.67 ms); loads issued all
+    before the stores brought 0.53 ms, and Int32 instead of Int64 index arithmetic (64-bit
+    integer division is slow on GPUs) 0.44 ms.
+  - They still take 60–70% of a call on the H100. Reading the fibers in place inside the DCT
+    (no gather and scatter at all) would take most of that away, but needs DCT kernels of our
+    own or FFTL's support for a gathered input.
+  - FFTL's DCTs match cuFFT's rfft on the H100 but take about twice as long on the RTX PRO
+    6000 in Float32. FFTL's rules are tuned on an M1 Max; one to raise with FFTL.
+  - In Float64 the RTX PRO 6000 is slow with cuFFT too (5× the H100): its FP64 throughput.
+  - The H100 has 1.6× the memory bandwidth, so it stays ahead on large batches. At 10⁴ fibers
+    the RTX PRO 6000's 128 MB L2 cache holds the whole batch, and it is faster in Float32.
 
 ## Implementation order
 

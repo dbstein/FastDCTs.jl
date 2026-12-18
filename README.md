@@ -71,10 +71,9 @@ mul!(ud, p, Xd)                                    # queued on the task's stream
 - The results agree with the CPU's to rounding. Calls are asynchronous, and a plan holds
   scratch memory on the device: don't run one plan from two tasks at once.
 - Each call launches a kernel that gathers the segments, one FFTL DCT per size (N, n) and a
-  kernel that scatters the results. On an RTX A6000, 1000 segments of `SVector{3, Float64}`
-  values with N from 32 to 256 take 74 µs (one CPU thread: 1.4 ms); with N = 64, 27 µs.
-  Queueing a call costs the CPU 10–35 µs, so small batches (below about 50 segments) are
-  faster on the CPU.
+  kernel that scatters the results; see [Benchmarks](#benchmarks) for timings. Queueing a
+  call costs the CPU 10–35 µs, so small batches (below about 50 segments) are faster on the
+  CPU.
 - FFTL compiles kernels for each shape it transforms: the first GPU plan and call in a
   session take about 25 s, and each new combination of a size (N, n) and its number of
   segments 0.3–1 s, mostly on its first call. Plans for a batch whose numbers of segments
@@ -85,6 +84,53 @@ mul!(ud, p, Xd)                                    # queued on the task's stream
 Loading JLD2 enables saving plans, batched or not (for example inside a saved simulation
 state): a plan is stored as its parameters and made again on loading. A GPU plan stores its
 backend, so loading it needs the GPU's package and FFTL.
+
+## Benchmarks
+
+Median times of values → coefficients (`n = N`, default plans), with Julia 1.12.6. CPU times
+are on an Intel Xeon 6960P. To reproduce, from the package directory:
+
+```
+julia --project=benchmark -e 'using Pkg; Pkg.instantiate()'
+julia --project=benchmark -t <cores> benchmark/run.jl
+```
+
+**One vector, one thread.** FFTW's own DCT-II (`REDFT10`) of the same `Float64` vector is
+shown for comparison; it is the bare transform, without the scaling to Chebyshev coefficients.
+
+| N | FFTW's DCT-II, `Float64` | `Float64` | `SVector{3, Float64}` | `SVector{3, Dual{4, Float64}}` |
+|---:|---:|---:|---:|---:|
+| 16 | 85.0 ns | 47.0 ns | 83.5 ns | 443 ns |
+| 32 | 111 ns | 66.2 ns | 157 ns | 814 ns |
+| 64 | 242 ns | 190 ns | 315 ns | 1.74 µs |
+| 128 | 472 ns | 397 ns | 663 ns | 3.92 µs |
+| 256 | 776 ns | 776 ns | 2.28 µs | 13.0 µs |
+| 1024 | 3.29 µs | 3.29 µs | 11.8 µs | 70.5 µs |
+
+**Batches.** Fibers with N drawn from 32, 64, 128 and 256 (120 on average): the values of all
+fibers in one `Vector{SVector{3, T}}` and their coefficients in one flat `Vector{T}`, fiber
+after fiber. CPU times are on 1 and on 18 cores; GPU times include waiting for the result, but
+not the first call's compilation (see [On GPUs](#on-gpus)).
+
+| fibers | values | CPU, 1 thread | CPU, 18 threads | H100 | RTX PRO 6000 Blackwell |
+|---:|:---|---:|---:|---:|---:|
+| 10³ | `SVector{3, Float64}` | 1.28 ms | 243 µs | 41.5 µs | 61.3 µs |
+| 10⁴ | | 12.0 ms | 1.60 ms | 119 µs | 201 µs |
+| 10⁵ | | 159 ms | 14.0 ms | 1.07 ms | 2.79 ms |
+| 10³ | `SVector{3, Float32}` | 937 µs | 206 µs | 35.0 µs | 34.8 µs |
+| 10⁴ | | 9.71 ms | 1.53 ms | 86.8 µs | 66.4 µs |
+| 10⁵ | | 100 ms | 11.9 ms | 705 µs | 1.13 ms |
+| 10³ | `SVector{3, Dual{4, Float64}}` | 5.67 ms | 781 µs | 68.2 µs | 102 µs |
+| 10⁴ | | 64.5 ms | 4.53 ms | 482 µs | 1.09 ms |
+| 10⁵ | | 856 ms | 59.4 ms | 4.42 ms | 8.60 ms |
+
+- The H100 is 9–18× faster than 18 cores for 10⁴ fibers and more, and 6–11× for 10³.
+- In `Float32` the RTX PRO 6000 ties the H100 at 10³ fibers and is 1.3× faster at 10⁴, where
+  its 128 MB L2 cache holds the whole batch. At 10⁵ it is 1.6× slower: it has less memory
+  bandwidth (a plain copy moves 1.2–1.3 TB/s on it, 2.1 TB/s on the H100), and FFTL's DCTs,
+  which are not tuned for it, take twice as long there as cuFFT's FFTs of the same data.
+- In `Float64` and with Duals the RTX PRO 6000 is 1.5–2.6× slower than the H100, consistent
+  with its low FP64 throughput.
 
 ## Tests
 
