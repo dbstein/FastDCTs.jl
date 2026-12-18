@@ -75,10 +75,10 @@ mul!(ud, p, Xd)                                    # queued on the task's stream
   values with N from 32 to 256 take 74 µs (one CPU thread: 1.4 ms); with N = 64, 27 µs.
   Queueing a call costs the CPU 10–35 µs, so small batches (below about 50 segments) are
   faster on the CPU.
-- FFTL compiles kernels for each shape it transforms: the first GPU plan in a session takes
-  about 20 s, and each new combination of a size (N, n) and its number of segments about
-  0.5 s on its first call. Plans for a batch whose numbers of segments keep changing pay this
-  again for each new combination.
+- FFTL compiles kernels for each shape it transforms: the first GPU plan and call in a
+  session take about 25 s, and each new combination of a size (N, n) and its number of
+  segments 0.3–1 s, mostly on its first call. Plans for a batch whose numbers of segments
+  keep changing pay this again for each new combination.
 
 ## Saving
 

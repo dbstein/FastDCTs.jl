@@ -1,8 +1,12 @@
-# The transforms against dense reference matrices, for every kind of element, size, number
-# of coefficients and ordering; inverses; ForwardDiff.
+# The transforms against dense reference matrices, for every size, number of coefficients and
+# ordering, and kinds of element; inverses; ForwardDiff.
 
-const VALUE_TYPES = (Float64, Float32, SVector{3, Float64}, SVector{3, Float32}, DT,
-                     SVector{3, DT}, ComplexF64, Triple)
+# A plan sees only the float type and the width of the values. So the element types here cover
+# both float types, widths 1, 2, 3 and 15, and each way of building a value from floats:
+# SVectors, Duals (partials included), complex numbers, and a user type with a field of size
+# zero. The ForwardDiff tests add plain Duals, and the batches SVector{3, Float32}.
+const VALUE_TYPES = (Float64, Float32, SVector{3, Float64}, SVector{3, DT}, ComplexF64, Triple)
+const DCT_VALUE_TYPES = (Float64, SVector{3, Float32}, SVector{3, DT})
 
 function test_chebyshev_transforms(V)
     for N in (1, 2, 3, 4, 5, 11, 16, 64), ordering in (:increasing, :decreasing)
@@ -59,7 +63,7 @@ end
     @testset "Chebyshev, $V" for V in VALUE_TYPES
         test_chebyshev_transforms(V)
     end
-    @testset "DCT-II and DCT-III, $V" for V in VALUE_TYPES
+    @testset "DCT-II and DCT-III, $V" for V in DCT_VALUE_TYPES
         test_dcts(V)
     end
     @testset "FFTW's dct and idct" begin

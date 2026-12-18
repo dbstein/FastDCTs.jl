@@ -59,7 +59,11 @@ _scales(::Type{DCT3}, N) = (sqrt(1 / N), sqrt(1 / (2N)))
 _fftl_kind(::Type{<:ForwardKind}) = FFTL.REDFT10
 _fftl_kind(::Type{<:InverseKind}) = FFTL.REDFT01
 
-function FastDCTs._gpu_batched_plan(backend::KA.GPU, ::Type{K}, ::Type{T}, ::Val{M}, s::Segments,
+FastDCTs._gpu_batched_plan(::KA.CPU, ::Type{K}, ::Type{T}, ::Val{M}, s::Segments,
+                           ordering::Symbol) where {K, T, M} =
+    throw(ArgumentError("batched transforms on the CPU use FFTW: leave `backend` out"))
+
+function FastDCTs._gpu_batched_plan(backend::KA.Backend, ::Type{K}, ::Type{T}, ::Val{M}, s::Segments,
                                     ordering::Symbol) where {K, T, M}
     forward = K <: ForwardKind
     in_starts = forward ? s.value_starts : s.coefficient_starts

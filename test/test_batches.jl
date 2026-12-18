@@ -18,7 +18,7 @@ function expected_batch(single, forward::Bool, s::Segments, Y, X, ::Type{V}) whe
     return E
 end
 
-function test_batches()
+@testset "batches" begin
     # (value type, element type of the values' array, of the coefficients' array)
     cases = [(Float64, Float64, Float64),
              (Float32, Float32, Float32),
@@ -124,7 +124,7 @@ function test_batches()
         @inferred plan_chebyshev_transform(V, s2; ordering = :decreasing)
         @inferred inv(plan_dct2(V, Segments([4, 8], [1, 5], [1, 5])))
         p = plan_chebyshev_transform(V, s2; ntasks = 1)
-        let X = myrand(V, Lx), C = myrand(DT, Lc), q = inv(p)    # (fresh variables: not boxed)
+        let X = myrand(V, Lx), C = myrand(DT, Lc), p = p, q = inv(p)    # (fresh variables: not boxed)
             assert_noalloc(() -> mul!(C, p, X))
             assert_noalloc(() -> mul!(X, q, C))
         end
@@ -189,8 +189,4 @@ function test_batches()
             @test state.label == "fibers"
         end
     end
-end
-
-@testset "batches" begin
-    test_batches()
 end

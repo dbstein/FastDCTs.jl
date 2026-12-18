@@ -17,6 +17,13 @@ Metal not yet) are implemented; the rest is a proposal.
   sizes N, grouped so there aren't too many.
 - `T` is a float or a ForwardDiff `Dual` over floats.
 - Julia 1.10 and later: no feature needs a newer one, and the tests pass on 1.10, 1.11, 1.12 and 1.13. FFTW.jl 1.10 needs Julia 1.10.
+- Batch names: `Segments` (exported), `BatchedDCTPlan`, `GPUBatchedDCTPlan`.
+- GPU plans don't pad their shapes. Every new count of segments of a size compiles FFTL's
+  kernels for a new shape (up to about 1 s). JellySim's fiber counts do change during a run,
+  but it already limits how often it rebuilds its operators. If it turns out to matter: round
+  each class's number of rows up to a few sizes (say powers of 2^(1/4), at most 19% extra
+  work), padding with unused rows, so that nearby counts share kernels.
+- `Pkg.test()` stays under a minute; the GPU tests on JLArrays run on request (and in CI).
 
 ## What the measurements imply
 
@@ -183,20 +190,22 @@ in fresh processes), roughly 3–14×. The gather and scatter kernels run at 580
 card's bandwidth (768 GB/s). Below about 50 segments of N = 64 the CPU is faster: 10 segments
 take 5 µs on the CPU and 13 µs on the GPU.
 
-**Compilation.** FFTL compiles its kernels for each shape (M·S) × N it transforms, whatever the
-number of rows: about 0.5 s per new shape on the first call (CUDA and JLArrays alike). Its
-first plan in a session takes about 14 s more (FFTL's own planner compiling; 20 s for the
-first `GPUBatchedDCTPlan`). So a plan pays about 0.5 s per class the first time, and plans for
-batches whose numbers of segments per size keep changing pay it again for each new count.
+**Compilation.** FFTL compiles its kernels for each shape (M·S) × N it transforms: 0.3–1 s per
+new shape, most of it on the first call (CUDA and JLArrays alike). Before that, FFTL's first
+plan and first transform in a session take about 20 s together, and the extension's own code
+about 5 s more. So a plan pays up to about 1 s per class the first time, and plans for batches
+whose numbers of segments per size keep changing pay it again for each new count.
 
 The results agree with the CPU's to rounding (relative 4e-16 in Float64, 1.2e-7 in Float32
 over all kinds, orderings and element types tested), not bitwise: the GPU uses FFTL's real
 DCTs, the CPU its complex-FFT algorithm.
 
 **Tests.** `test/gpu_batch_tests.jl` compares GPU plans with CPU plans for an array type.
-`Pkg.test()` runs a lean set on JLArrays (GPU arrays in CPU memory, run through the same
-kernels and FFTL code): about 60 s, most of it compiling. `test/cuda` and `test/metal` are
-environments whose `runtests.jl` run the thorough set on a real GPU (Metal in Float32 only).
+`Pkg.test(; test_args = ["gpu"])` adds a lean set on JLArrays (GPU arrays in CPU memory, run
+through the same kernels and FFTL code) to the CPU tests: one value type on a few shapes, about
+45 s, nearly all of it compiling. Plain `Pkg.test()` leaves it out, to stay under a minute (the
+CPU tests take about 45 s); CI runs it. `test/cuda` and `test/metal` are environments whose
+`runtests.jl` run the thorough set on a real GPU (Metal in Float32 only).
 
 ## Dependencies
 
@@ -258,14 +267,9 @@ many panels.
    representation that only JellySim's own tests use, and share only infrastructure (element
    types, caches, aligned scratch, batches) with the Chebyshev code. If they come in later,
    the package name `FastDCTs` becomes too narrow.
-2. **Names**: `Segments` (exported), `BatchedDCTPlan` and `GPUBatchedDCTPlan`.
-3. **Changing numbers of segments on GPUs.** FFTL compiles per shape (segments of a size ×
-   floats per value) × N, about 0.5 s each. If JellySim's fiber counts per size change during a
-   run, every new count compiles again. A fix: round each class's number of rows up to a few
-   sizes (say powers of 2^(1/4), at most 19% extra work), padding with unused rows, so that
-   nearby counts share kernels. Worth doing only if the counts do change.
-4. **FFTL's first plan takes about 14 s** in a fresh session (its planner compiling); a
-   precompile workload in FFTL would remove most of it. One to raise with FFTL.
+2. **FFTL's first plan and transform take about 20 s** in a fresh session (compiling). Its
+   precompile workload covers only its CPU plans; one for its GPU code would remove most of
+   this. One to raise with FFTL.
 
 ## Ideas for later
 

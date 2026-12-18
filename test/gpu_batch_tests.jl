@@ -1,12 +1,13 @@
 # Batches on GPUs (GPUBatchedDCTPlan), for the GPU array type AT: the same results as the CPU's
 # batched plans, to rounding, with everything outside the segments left as it was; inverses;
 # plans made from arrays and from types; errors; saving. runtests.jl runs these with JLArrays
-# (GPU arrays in CPU memory, run through the same kernels); test/cuda and test/metal with real
-# GPUs. Needs FFTL loaded, and test_utils.jl.
+# (GPU arrays in CPU memory, run through the same kernels) when asked to; test/cuda and
+# test/metal with real GPUs. Needs FFTL loaded, and test_utils.jl.
 #
-# FFTL compiles its kernels for each shape of matrix it transforms, (number of segments of a
-# size × floats per value) × N, at about 0.5 s a shape on the first call. `thorough = false`
-# keeps the shapes few (about 20 s), for the default test run; the GPU runs are thorough.
+# FFTL compiles its kernels on first use: about 20 s once, then 0.3-1 s for each new shape of
+# matrix it transforms, (number of segments of a size × floats per value) × N. `thorough =
+# false` is one value type on a few shapes, all reused (about 50 s on JLArrays, nearly all
+# compiling); the GPU runs are thorough.
 
 # The largest difference between the floats of a and b, relative to the largest float of b.
 relative_error(a, b) = maximum(abs, flat(a) - flat(b)) / max(1, maximum(abs, flat(b)))
@@ -18,7 +19,8 @@ function test_gpu_batches(AT; floats = (Float64, Float32), thorough = true)
     sizes = thorough ? [(1, 1), (2, 2), (2, 1), (5, 3), (16, 16), (16, 9), (16, 16), (33, 20), (64, 64),
                         (64, 1), (64, 64), (7, 7), (128, 100)] :
                        [(1, 1), (5, 3), (16, 16), (16, 9), (16, 16)]
-    square = [(N, N) for (N, _) in sizes]
+    # (lean: the same FFTL shapes as the Chebyshev batches, which FFTL has compiled already)
+    square = thorough ? [(N, N) for (N, _) in sizes] : [(1, 1), (5, 5), (16, 16), (16, 16)]
 
     @testset "$T" for T in floats
         DualT = ForwardDiff.Dual{Nothing, T, 4}
@@ -27,8 +29,8 @@ function test_gpu_batches(AT; floats = (Float64, Float32), thorough = true)
                  (SVector{3, T}, SVector{3, T}, T),
                  (SVector{3, DualT}, SVector{3, DualT}, SVector{3, DualT}),
                  (Complex{T}, T, Complex{T})]
-        if !thorough   # widths 3 and 2 in the first float type, 3 in the others
-            cases = T === first(floats) ? cases[[2, 4]] : [(SVector{3, T}, T, SVector{3, T})]
+        if !thorough   # one case, as JellySim stores them: values in SVectors, coefficients in floats
+            cases = cases[2:2]
         end
         tol = tolerance(T)
 
@@ -69,7 +71,7 @@ function test_gpu_batches(AT; floats = (Float64, Float32), thorough = true)
 
     T = first(floats)
     V = SVector{3, T}
-    s, Lx, Lc = random_segments([(16, 12), (8, 8), (16, 12)])
+    s, Lx, Lc = random_segments([(16, 12), (5, 5), (16, 12)])    # (shapes compiled above)
     X, C = myrand(V, Lx), myrand(V, Lc)
     Xd, Cd = AT(X), AT(C)
     q = plan_chebyshev_transform(V, s; backend)
@@ -77,9 +79,9 @@ function test_gpu_batches(AT; floats = (Float64, Float32), thorough = true)
     @testset "plans from arrays" begin
         @test typeof(plan_chebyshev_transform(Xd, s)) === typeof(q)
         @test plan_ichebyshev_transform(Cd, s) isa FastDCTs.GPUBatchedDCTPlan
-        s2 = Segments([8, 8], [1, 9], [1, 9])
-        @test plan_dct2(AT(zeros(V, 16)), s2) isa FastDCTs.GPUBatchedDCTPlan
-        @test plan_dct3(AT(zeros(V, 16)), s2) isa FastDCTs.GPUBatchedDCTPlan
+        s2 = Segments([16, 16], [1, 17], [1, 17])
+        @test plan_dct2(AT(zeros(V, 32)), s2) isa FastDCTs.GPUBatchedDCTPlan
+        @test plan_dct3(AT(zeros(V, 32)), s2) isa FastDCTs.GPUBatchedDCTPlan
         # (CPU arrays still give CPU plans)
         @test plan_chebyshev_transform(X, s) isa FastDCTs.BatchedDCTPlan
         @test (q.segments, q.ordering, q.backend) == (s, :increasing, backend)
@@ -106,14 +108,16 @@ function test_gpu_batches(AT; floats = (Float64, Float32), thorough = true)
         @test_throws ArgumentError mul!(AT(myrand(SVector{3, Float16}, Lc)), q, Xd)
         @test_throws DimensionMismatch mul!(Cd, q, Xd[1:Lx-3])
         @test_throws DimensionMismatch mul!(Cd[1:Lc-3], q, Xd)
-        overlapping = Segments([8, 8], [1, 9], [1, 5])
-        @test_throws ArgumentError mul!(AT(myrand(V, 20)), plan_chebyshev_transform(V, overlapping; backend),
-                                        AT(myrand(V, 16)))
+        overlapping = Segments([16, 16], [1, 17], [1, 9])
+        @test_throws ArgumentError mul!(AT(myrand(V, 24)), plan_chebyshev_transform(V, overlapping; backend),
+                                        AT(myrand(V, 32)))
         D = AT(myrand(V, 64))
-        two = Segments([8, 8], [1, 9], [1, 9])
+        two = Segments([16, 16], [1, 17], [1, 17])
         @test_throws ArgumentError mul!(view(D, 25:64), plan_chebyshev_transform(V, two; backend), view(D, 1:32))
         # backends without GPU support
         @test_throws ArgumentError plan_chebyshev_transform(V, s; backend = :not_a_backend)
+        cpu = Base.get_extension(FastDCTs, :FastDCTsFFTLExt).KA.CPU()
+        @test_throws ArgumentError plan_chebyshev_transform(V, s; backend = cpu)
     end
 
     @testset "JLD2" begin
