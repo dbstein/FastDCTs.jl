@@ -18,4 +18,5 @@ include("test_utils.jl")
     include("test_plans.jl")
     include("test_errors.jl")
     include("test_lazy_cache.jl")
+    include("test_batches.jl")
 end

@@ -139,12 +139,20 @@ function LinearAlgebra.mul!(y::AbstractVector, p::DCTPlan{K, T, M}, x::AbstractV
     yr = _as_real_matrix(T, Val(M), y)
     @no_escape begin
         buffer = _aligned_matrix(@alloc_ptr(_aligned_nbytes(Complex{T}, M, p.N)), Complex{T}, M, p.N)
-        _load!(buffer, p, xr)
-        p.fft * buffer
-        _unload!(yr, p, buffer)
+        _transform!(yr, p, xr, buffer)
         nothing
     end
     return y
+end
+
+# The transform of the real matrix xr into yr, through the aligned M×N scratch matrix buffer.
+# Nothing is checked.
+@inline function _transform!(yr::AbstractMatrix{T}, p::DCTPlan{K, T, M}, xr::AbstractMatrix{T},
+                             buffer::AbstractMatrix{Complex{T}}) where {K, T, M}
+    _load!(buffer, p, xr)
+    p.fft * buffer
+    _unload!(yr, p, buffer)
+    return nothing
 end
 
 Base.:*(p::DCTPlan, x::AbstractVector) = mul!(similar(x, _output_length(p)), p, x)

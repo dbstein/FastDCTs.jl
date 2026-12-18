@@ -1,7 +1,7 @@
 # FastDCTs API redesign: proposal
 
-Status: step 1 (single-fiber CPU plans) is implemented; the rest is a proposal. Names marked
-*(name?)* are open.
+Status: steps 1 (single-fiber CPU plans) and 2 (CPU batches) are implemented; the rest is a
+proposal.
 
 ## Decisions already made
 
@@ -16,6 +16,7 @@ Status: step 1 (single-fiber CPU plans) is implemented; the rest is a proposal. 
   fiber f = `XL[a_f:b_f]`). All fibers are handed over in one call. There are usually several
   sizes N, grouped so there aren't too many.
 - `T` is a float or a ForwardDiff `Dual` over floats.
+- Julia 1.10 and later: no feature needs a newer one, and the tests pass on 1.10, 1.11, 1.12 and 1.13. FFTW.jl 1.10 needs Julia 1.10.
 
 ## What the measurements imply
 
@@ -72,40 +73,80 @@ p = plan_dct2(x); q = plan_dct3(x)                             # orthonormal; n 
 - Plans save with JLD2 through the extension `FastDCTsJLD2Ext`, as their parameters
   (`FastDCTs.SerializedDCTPlan`); loading makes them again.
 
-## Batches (CPU and GPU)
+## Batches (CPU: implemented; GPU: proposal)
 
 ```julia
-fibers = Segments(N_in, first_in, first_out; n_out = N_in)     # (name?)
-p = plan_chebyshev_transform(X, fibers; ordering)              # device and V come from X
-mul!(C, p, X)           # every fiber, one call
+s = Segments(N, value_starts, coefficient_starts; n = N)
+p = plan_chebyshev_transform(X, s; ordering, flags, ntasks)    # V = eltype(X); device from X (GPU: later)
+p = plan_chebyshev_transform(V, s; ordering, flags, ntasks)    # V given
+mul!(C, p, X)           # every segment, one call
 mul!(X, inv(p), C)      # back
+q = plan_ichebyshev_transform(C, s)                            # likewise plan_dct2, plan_dct3
 ```
 
-- Per fiber f: `N_in[f]` values start at element `first_in[f]` of the source and `n_out[f]`
-  results start at element `first_out[f]` of the destination. Each argument is a vector (one
-  entry per fiber) or a single integer for all fibers.
-- **Offsets count elements of the array they index.** One value occupies
+- Segment f has `N[f]` values starting at element `value_starts[f]` of the values' vector, and
+  `n[f]` coefficients starting at element `coefficient_starts[f]` of the coefficients' vector.
+  Each argument is a vector (one entry per segment) or an integer for all. Naming the starts by
+  what they hold (values, coefficients) rather than by input and output keeps the inverse plan
+  unambiguous: it reads coefficients and writes values with the same `Segments`.
+- **Starts count elements of the array they index.** One value occupies
   `sizeof(V) ÷ sizeof(eltype(A))` consecutive elements of an array `A`: one element of
   `XL::Vector{SVector{3,TT}}`, three of JellySim's flat state vector `Vector{TT}`. So JellySim can
   pass `node_off[f] + 1` and `state_off[f] + 1` unchanged, and the same `Segments` works for
-  Float32 and every Dual width.
-- When the source's element type isn't the value type (e.g. decoding from the flat state vector),
-  pass `value_type = SVector{3,TT}`.
-- Fibers with the same `(N_in, n_out)` form one class. Classes are grouped internally; fibers
-  don't need to be sorted or contiguous.
-- Source and destination must not overlap.
+  Float32 and every Dual width. The element type may differ between source and destination and
+  between calls; each must be made of the plan's float type, in a number of floats dividing M.
+- When an array's elements aren't whole values (decoding from the flat state vector), make the
+  plan from the type: `plan_ichebyshev_transform(SVector{3,TT}, s)`.
+- Segments may sit anywhere, in any order, with gaps; inputs may overlap (two segments may read
+  the same values). Every call checks, in one pass each: element types, that both arrays are
+  contiguous (stride 1), that they don't share memory (`Base.mightalias`), that every segment is
+  in bounds, and that no two outputs overlap (the plan keeps the segments sorted by output
+  start).
+- The batched plan, `BatchedDCTPlan{K,T,M,P}`, is not an `AbstractFFTs.Plan`: its input and
+  output lengths depend on the arrays' element types, so it has no `size`, `*` or `\`. `inv`
+  makes the inverse plan anew (it allocates), so keep it.
+- Saved with JLD2 like single plans (`SerializedBatchedDCTPlan`, holding the `Segments`).
 
-JellySim example (positions; tension is the same with `V = TT` and its own offsets):
+JellySim example (positions; tension is the same with `V = TT` and its own starts):
 
 ```julia
-fibers = Segments(Nnodal, node_off[1:end-1] .+ 1, state_off .+ 1; n_out = NcoeffV)
-encode = plan_chebyshev_transform(X, fibers)      # X: nodal Vector{SVector{3,TT}}, CPU or GPU
-mul!(u, encode, X)                                # position coefficients into the state vector
-mul!(X, inv(encode), u)                           # decode
+s = Segments(Nnodal, node_off[1:end-1] .+ 1, state_off .+ 1; n = NcoeffV)
+encode = plan_chebyshev_transform(X, s)     # X: nodal Vector{SVector{3,TT}}
+mul!(u, encode, X)                          # position coefficients into the state vector
+mul!(X, inv(encode), u)                     # decode
 ```
 
-**CPU execution.** Each class uses one shared single-fiber plan. Fibers are split across
-`ntasks` tasks (keyword; default `Threads.nthreads()`; `ntasks = 1` allocates nothing).
+**CPU execution.**
+- Segments with the same `(N, n)` share one single-fiber plan, and each segment runs the same
+  load → FFT → unload as a single plan, through pointers into the arrays, so results are
+  bitwise identical to single plans (tested).
+- One task: 1.03–1.25× faster than a loop of single-plan `mul!` calls on views (1000 segments,
+  N = 32–256), since it skips the per-call checks and Bumper setup. Allocates nothing.
+- Tasks: `ntasks` (default `Threads.nthreads()`), the calling task included. The segments are
+  ordered by input position and split into about 4 pieces of equal work per task; the tasks
+  take pieces from an atomic counter. The scratch matrices of all tasks come from the caller's
+  Bumper buffer, so spawned tasks don't each create one.
+- Batches below about 70 µs of single-thread work run in one task: spawning and waiting costs
+  about 25 µs a call here, and past the cutoff more tasks always beat fewer.
+
+Measured on this workstation (Xeon Gold 6244, 2 × 8 cores, fresh process with 8 threads,
+back-to-back calls for 1 s; speedup over one task):
+
+| batch (N ∈ 32–256, mixed) | 2 tasks | 4 tasks | 8 tasks |
+|---|---|---|---|
+| 1000 × `SVector{3,Float64}` (1.3 ms on one task) | 1.7 | 1.9–2.8 | 4.7–5.0 |
+| 1000 × `SVector{3,Dual{4}}` (7.1 ms) | 1.7–1.8 | 3.1–3.2 | 6.0 |
+| 100 × `SVector{3,Float64}` (130 µs) | 1.3–1.5 | 2.1–2.4 | 3.0–3.4 |
+
+The ranges span Julia's default (idle threads sleep) and spinning idle threads
+(`JULIA_THREAD_SLEEP_THRESHOLD=infinite`). Benchmarks here are sensitive to the CPU's power
+management: idle cores sit at 1.2 GHz (powersave governor) and take milliseconds to speed up,
+so a task woken on an idle core runs up to 3× slower at first. Two consequences:
+- Static splitting (one equal piece per task) scaled erratically (4 tasks slower than 2), as the
+  slowest core decided. Pieces taken dynamically fixed that: with sleeping threads, 4 tasks
+  went from 1.1× to 1.9–2.0× and 8 tasks with Duals from 3.1× to 5.8×. Ordering segments by
+  position rather than by size added about 10%.
+- Short benchmarks with idle gaps understate the speedup a busy simulation would see.
 
 **GPU execution** (extension `FastDCTsFFTLExt`, loaded by `using FFTL`):
 
@@ -176,14 +217,25 @@ many panels.
 
 ## Open questions
 
-1. **Package scope and name**: whether JellySim's Fourier (RFFT) plans join.
-2. **Julia 1.10 (LTS) support**, or 1.11+ only. Nothing in step 1 needs 1.11.
+1. **JellySim's Fourier (RFFT) plans.** Recommendation: leave them out. They serve a periodic
+   representation that only JellySim's own tests use, and share only infrastructure (element
+   types, caches, aligned scratch, batches) with the Chebyshev code. If they come in later,
+   the package name `FastDCTs` becomes too narrow.
+2. **Names**: `Segments` (exported) and `BatchedDCTPlan`.
+
+## Ideas for later
+
+- **A real-input FFT inside the Chebyshev transforms.** The transforms run a complex FFT of
+  length N on real data. FFTW's real-to-complex FFT (laid out with N contiguous, which the
+  load step could write) was 1.3–1.7× faster on the FFT part for N ≥ 128, but 1.1–1.5× slower
+  for N ≤ 64 (M = 1, 3, 15). The FFT is about half the time, so roughly 10–25% overall for
+  N ≥ 128, less below; an internal change, chosen per N.
 
 ## Implementation order
 
 1. Single-fiber CPU plans: kind types, one plan type with `n ≤ N`, generic `V`, `bfft`, internal
    caches, AbstractFFTs interface, JLD2 as an extension. Done.
-2. CPU batches: `Segments`, classes, tasks.
+2. CPU batches: `Segments`, classes, tasks taking pieces dynamically, JLD2. Done.
 3. GPU extension: gather/scatter kernels and FFTL. Tested against the CPU results on CUDA here.
-4. Documentation, CI, Julia version range.
+4. Documentation, CI (Julia 1.10, the minimum, and the latest release).
 5. JellySim switch-over.

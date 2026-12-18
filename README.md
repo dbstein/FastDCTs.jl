@@ -32,8 +32,34 @@ any tag with 4 partials. Making a plan is cheap once an FFTW plan with the same 
 element width, `N`, `flags` and `num_threads` exists (they are cached), but keep plans rather
 than making them in hot loops.
 
-Loading JLD2 enables saving plans (for example inside a saved simulation state): a plan is
-stored as its parameters and made again on loading.
+## Batches
+
+Many segments of long vectors, each transformed on its own, in one call, shared among tasks:
+
+```julia
+using FastDCTs, LinearAlgebra, StaticArrays
+N = [64, 128, 64]                                  # values per segment
+X = rand(SVector{3, Float64}, sum(N))              # the segments' values, one after the other
+s = Segments(N, [1, 65, 193], [1, 200, 600]; n = [60, 120, 60])
+p = plan_chebyshev_transform(X, s)                 # values → coefficients
+u = zeros(1000)                                    # coefficients, 3 floats each, with gaps
+mul!(u, p, X)                                      # u[1:180]: the 60 coefficients of segment 1, …
+mul!(X, inv(p), u)                                 # back (the dropped coefficients as zero)
+```
+
+- Segment `f` has `N[f]` values starting at element `value_starts[f]` of the values' vector,
+  and `n[f] ≤ N[f]` coefficients starting at element `coefficient_starts[f]` of the
+  coefficients' vector. Starts count elements of the vector they index into, which may hold
+  whole values (`Vector{SVector{3, Float64}}`) or parts of them (`Vector{Float64}`).
+- The segments may sit in any order, with gaps; the outputs must not overlap, and the source
+  and destination must be contiguous vectors that don't share memory (all checked).
+- `ntasks` (default `Threads.nthreads()`) tasks share the work; batches that would take less
+  than about 70 µs run in the calling task, without allocating.
+
+## Saving
+
+Loading JLD2 enables saving plans, batched or not (for example inside a saved simulation
+state): a plan is stored as its parameters and made again on loading.
 
 ## Provenance
 
