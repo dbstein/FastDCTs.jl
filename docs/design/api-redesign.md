@@ -1,7 +1,7 @@
 # FastDCTs API redesign: proposal
 
-Status: steps 1 (single-fiber CPU plans) and 2 (CPU batches) are implemented; the rest is a
-proposal.
+Status: steps 1 (single-fiber CPU plans), 2 (CPU batches) and 3 (GPU batches; tested on CUDA,
+Metal not yet) are implemented; the rest is a proposal.
 
 ## Decisions already made
 
@@ -73,12 +73,12 @@ p = plan_dct2(x); q = plan_dct3(x)                             # orthonormal; n 
 - Plans save with JLD2 through the extension `FastDCTsJLD2Ext`, as their parameters
   (`FastDCTs.SerializedDCTPlan`); loading makes them again.
 
-## Batches (CPU: implemented; GPU: proposal)
+## Batches: implemented
 
 ```julia
 s = Segments(N, value_starts, coefficient_starts; n = N)
-p = plan_chebyshev_transform(X, s; ordering, flags, ntasks)    # V = eltype(X); device from X (GPU: later)
-p = plan_chebyshev_transform(V, s; ordering, flags, ntasks)    # V given
+p = plan_chebyshev_transform(X, s; ordering, flags, ntasks)    # V = eltype(X); runs where X is
+p = plan_chebyshev_transform(V, s; ordering, flags, ntasks, backend)  # V given; backend: nothing (CPU) or a GPU backend
 mul!(C, p, X)           # every segment, one call
 mul!(X, inv(p), C)      # back
 q = plan_ichebyshev_transform(C, s)                            # likewise plan_dct2, plan_dct3
@@ -148,29 +148,66 @@ so a task woken on an idle core runs up to 3× slower at first. Two consequences
   position rather than by size added about 10%.
 - Short benchmarks with idle gaps understate the speedup a busy simulation would see.
 
-**GPU execution** (extension `FastDCTsFFTLExt`, loaded by `using FFTL`):
+**GPU execution** (implemented: extension `FastDCTsFFTLExt`, loaded with FFTL,
+KernelAbstractions and GPUArraysCore; the GPU packages load the last two). A plan made from a
+GPU array, or with `backend` a KernelAbstractions GPU backend, is a `GPUBatchedDCTPlan`; a call:
 
-1. One gather kernel for all classes: copies each fiber into its class's FFT buffer, laid out with
-   the fiber index next to the component index, applying the ordering's signs and the scaling.
-2. One FFTL DCT per class (`REDFT10` forward, `REDFT01` inverse), batched over the class.
-3. One scatter kernel for all classes: writes the first `n` modes (forward) or the values
-   (inverse, with the missing modes treated as zero) to the destination.
+1. One gather kernel for all classes: copies each segment into its class's (M·S) × N matrix in
+   a scratch buffer (the segment index next to the component index, the layout in which FFTL is
+   fastest). Inverse kinds scale the coefficients here (with the ordering's signs) and write
+   zeros for the missing modes.
+2. One FFTL DCT per class (`REDFT10` forward, `REDFT01` inverse) along dimension 2, into a
+   second scratch buffer (FFTL documents only out-of-place calls).
+3. One scatter kernel for all classes: writes the first `n` modes (forward, scaled) or the
+   values (inverse) to the destination.
 
-That is 2 + (number of classes) launches per call. The first version may use three launches per
-class and fuse later. GPU plans own their device buffers and the offset tables, so a plan built
-for one fiber layout is rebuilt if the layout changes. Calls are asynchronous on the task's
-stream, and one plan must not run on two streams at once.
+The kernels find each item's class by a short search over the class table, and use 32-bit
+indices when everything fits (64-bit otherwise, tested by building a plan's tables in Int64).
+Calls are asynchronous on the task's stream; one plan must not run on two streams at once.
+`mul!` checks the same things as on the CPU, plus that both arrays are GPU vectors on the
+plan's backend. A CPU plan given GPU arrays not in CPU memory throws, pointing to the GPU form.
 
-The CPU keeps today's complex-FFT algorithm and the GPU uses FFTL's real DCT; the tests compare
-both against the dense reference and each other.
+Measured on an RTX A6000 (µs per call, 1000 segments, values → coefficients; the GPU column is
+device time; queueing a call costs the CPU 10–35 µs):
+
+| values | N | CPU, 1 task | GPU | of which gather + scatter |
+|---|---|---|---|---|
+| `SVector{3,Float64}` | 32, 64, 128, 256 (250 each) | 1377 | 74 | 14 |
+| `SVector{3,Float64}` | 64 | 520 | 27 | 10 |
+| `SVector{3,Dual{4}}` (Float64) | 32, 64, 128, 256 | 7378 | 232 | 91 |
+| `SVector{3,Float32}` | 32, 64, 128, 256 | 1187 | 28 | 13 |
+| `SVector{3,Dual{4}}` (Float32) | 32, 64, 128, 256 | 5476 | 85 | 54 |
+
+That is 19–90× one CPU thread; against 8 threads (taking them as 4.7–6× one thread, as measured
+in fresh processes), roughly 3–14×. The gather and scatter kernels run at 580–940 GB/s, about the
+card's bandwidth (768 GB/s). Below about 50 segments of N = 64 the CPU is faster: 10 segments
+take 5 µs on the CPU and 13 µs on the GPU.
+
+**Compilation.** FFTL compiles its kernels for each shape (M·S) × N it transforms, whatever the
+number of rows: about 0.5 s per new shape on the first call (CUDA and JLArrays alike). Its
+first plan in a session takes about 14 s more (FFTL's own planner compiling; 20 s for the
+first `GPUBatchedDCTPlan`). So a plan pays about 0.5 s per class the first time, and plans for
+batches whose numbers of segments per size keep changing pay it again for each new count.
+
+The results agree with the CPU's to rounding (relative 4e-16 in Float64, 1.2e-7 in Float32
+over all kinds, orderings and element types tested), not bitwise: the GPU uses FFTL's real
+DCTs, the CPU its complex-FFT algorithm.
+
+**Tests.** `test/gpu_batch_tests.jl` compares GPU plans with CPU plans for an array type.
+`Pkg.test()` runs a lean set on JLArrays (GPU arrays in CPU memory, run through the same
+kernels and FFTL code): about 60 s, most of it compiling. `test/cuda` and `test/metal` are
+environments whose `runtests.jl` run the thorough set on a real GPU (Metal in Float32 only).
 
 ## Dependencies
 
-| | before step 1 | after step 1 | planned |
-|---|---|---|---|
-| hard | FFTW, Bumper, UnsafeArrays, LinearAlgebra, ForwardDiff, StaticArrays, JLD2 | FFTW, AbstractFFTs, Bumper, UnsafeArrays, LinearAlgebra | + GPUArraysCore (a clear error for GPU arrays when FFTL isn't loaded) |
-| extension | none | JLD2 | + FFTL with KernelAbstractions (GPU) |
-| test only | | StaticArrays, ForwardDiff, JLD2 | + CUDA (when a GPU is present) |
+| | before step 1 | now |
+|---|---|---|
+| hard | FFTW, Bumper, UnsafeArrays, LinearAlgebra, ForwardDiff, StaticArrays, JLD2 | FFTW, AbstractFFTs, Bumper, UnsafeArrays, LinearAlgebra |
+| extension | none | JLD2; FFTL with KernelAbstractions and GPUArraysCore (GPU) |
+| test only | | StaticArrays, ForwardDiff, JLD2, FFTL, JLArrays; CUDA or Metal in test/cuda, test/metal |
+
+GPUArraysCore stayed out of the hard dependencies: a CPU plan recognizes GPU arrays by their
+pointer type (not a `Ptr`) and throws a clear error.
 
 - `LazyCache` stays, internal: its lock-free reads keep making plans cheap inside threaded loops.
   JellySim keeps its own copy for its other caches.
@@ -221,7 +258,14 @@ many panels.
    representation that only JellySim's own tests use, and share only infrastructure (element
    types, caches, aligned scratch, batches) with the Chebyshev code. If they come in later,
    the package name `FastDCTs` becomes too narrow.
-2. **Names**: `Segments` (exported) and `BatchedDCTPlan`.
+2. **Names**: `Segments` (exported), `BatchedDCTPlan` and `GPUBatchedDCTPlan`.
+3. **Changing numbers of segments on GPUs.** FFTL compiles per shape (segments of a size ×
+   floats per value) × N, about 0.5 s each. If JellySim's fiber counts per size change during a
+   run, every new count compiles again. A fix: round each class's number of rows up to a few
+   sizes (say powers of 2^(1/4), at most 19% extra work), padding with unused rows, so that
+   nearby counts share kernels. Worth doing only if the counts do change.
+4. **FFTL's first plan takes about 14 s** in a fresh session (its planner compiling); a
+   precompile workload in FFTL would remove most of it. One to raise with FFTL.
 
 ## Ideas for later
 
@@ -236,6 +280,7 @@ many panels.
 1. Single-fiber CPU plans: kind types, one plan type with `n ≤ N`, generic `V`, `bfft`, internal
    caches, AbstractFFTs interface, JLD2 as an extension. Done.
 2. CPU batches: `Segments`, classes, tasks taking pieces dynamically, JLD2. Done.
-3. GPU extension: gather/scatter kernels and FFTL. Tested against the CPU results on CUDA here.
+3. GPU batches: gather/scatter kernels and FFTL, as an extension. Done; tested on CUDA and
+   JLArrays, Metal still to run (test/metal).
 4. Documentation, CI (Julia 1.10, the minimum, and the latest release).
 5. JellySim switch-over.

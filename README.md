@@ -1,9 +1,9 @@
 # FastDCTs.jl
 
-Fast discrete cosine transforms and Chebyshev transforms, built on FFTW, for vectors whose
-elements are floats or bits types made of floats: `SVector`s, ForwardDiff `Dual`s (so the
-transforms are differentiable), complex numbers, your own structs. Planned once, then applied
-without allocating, from any number of threads.
+Fast discrete cosine transforms and Chebyshev transforms, built on FFTW (and on GPUs, FFTL),
+for vectors whose elements are floats or bits types made of floats: `SVector`s, ForwardDiff
+`Dual`s (so the transforms are differentiable), complex numbers, your own structs. Planned
+once, then applied without allocating, from any number of threads.
 
 - `plan_chebyshev_transform`: values at the `N` first-kind Chebyshev points
   `cos((2j-1)π/2N)` → the first `n ≤ N` Chebyshev coefficients
@@ -56,10 +56,35 @@ mul!(X, inv(p), u)                                 # back (the dropped coefficie
 - `ntasks` (default `Threads.nthreads()`) tasks share the work; batches that would take less
   than about 70 µs run in the calling task, without allocating.
 
+### On GPUs
+
+Load [FFTL.jl](https://github.com/JuliaMath/FFTL.jl) and the GPU's package, and make the plan
+from a GPU array (or give `backend`, a KernelAbstractions backend, with a value type):
+
+```julia
+using CUDA, FFTL                                   # or Metal, AMDGPU, oneAPI
+Xd, ud = CuArray(X), CUDA.zeros(1000)
+p = plan_chebyshev_transform(Xd, s)                # a GPUBatchedDCTPlan
+mul!(ud, p, Xd)                                    # queued on the task's stream
+```
+
+- The results agree with the CPU's to rounding. Calls are asynchronous, and a plan holds
+  scratch memory on the device: don't run one plan from two tasks at once.
+- Each call launches a kernel that gathers the segments, one FFTL DCT per size (N, n) and a
+  kernel that scatters the results. On an RTX A6000, 1000 segments of `SVector{3, Float64}`
+  values with N from 32 to 256 take 74 µs (one CPU thread: 1.4 ms); with N = 64, 27 µs.
+  Queueing a call costs the CPU 10–35 µs, so small batches (below about 50 segments) are
+  faster on the CPU.
+- FFTL compiles kernels for each shape it transforms: the first GPU plan in a session takes
+  about 20 s, and each new combination of a size (N, n) and its number of segments about
+  0.5 s on its first call. Plans for a batch whose numbers of segments keep changing pay this
+  again for each new combination.
+
 ## Saving
 
 Loading JLD2 enables saving plans, batched or not (for example inside a saved simulation
-state): a plan is stored as its parameters and made again on loading.
+state): a plan is stored as its parameters and made again on loading. A GPU plan stores its
+backend, so loading it needs the GPU's package and FFTL.
 
 ## Provenance
 

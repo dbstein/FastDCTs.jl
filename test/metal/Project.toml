@@ -1,0 +1,12 @@
+[deps]
+FFTL = "b53ef638-a7f0-46a4-97a9-16ee08a896af"
+FastDCTs = "679fe60b-8165-4830-b53a-43492bf45fbb"
+ForwardDiff = "f6369f11-7733-5829-9624-2563aa707210"
+JLD2 = "033835bb-8acc-5ee8-8aae-3f567f8a3819"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+Metal = "dde4c033-4e86-420c-a63e-0dd931031962"
+StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[sources]
+FastDCTs = {path = "../.."}

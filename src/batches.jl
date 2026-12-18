@@ -81,23 +81,32 @@ Base.show(io::IO, s::Segments) =
     print(io, "Segments(", length(s), length(s) == 1 ? " segment" : " segments", ")")
 
 ################################################################################
-# The plan type
+# The plan types
+
+"""
+    FastDCTs.AbstractBatchedDCTPlan{K, T, M}
+
+A plan for a batch ([`Segments`](@ref)): a [`BatchedDCTPlan`](@ref) (CPU, FFTW, threads) or a
+[`GPUBatchedDCTPlan`](@ref) (GPU, FFTL). `K`, `T` and `M` are as for a [`DCTPlan`](@ref).
+"""
+abstract type AbstractBatchedDCTPlan{K <: TransformKind, T <: Union{Float32, Float64}, M} end
 
 """
     BatchedDCTPlan{K, T, M, P}
 
 A planned transform of kind `K` (see [`FastDCTs.TransformKind`](@ref)) of every segment of a
 batch ([`Segments`](@ref)) at once, for values made of `M` values of the float type `T` (as
-for a [`DCTPlan`](@ref)). Made by the batch forms of the plan functions:
+for a [`DCTPlan`](@ref)), on the CPU. Made by the batch forms of the plan functions:
 
     plan_chebyshev_transform(X::AbstractVector, s::Segments; ordering = :increasing, flags = FFTW.ESTIMATE, ntasks = Threads.nthreads())
-    plan_chebyshev_transform(V::Type, s::Segments; ordering, flags, ntasks)
+    plan_chebyshev_transform(V::Type, s::Segments; ordering, flags, ntasks, backend = nothing)
 
 and likewise `plan_ichebyshev_transform`, `plan_dct2` and `plan_dct3` (these two without
 `ordering`). The value type `V` is `eltype(X)` in the first form; give it as a type when the
 array's elements aren't whole values (a `Vector{Float64}` holding `SVector{3, Float64}`
 values, for example). `ordering` and `flags` are as for single vectors
-([`plan_chebyshev_transform`](@ref)).
+([`plan_chebyshev_transform`](@ref)). Made from a GPU array, or with `backend` a GPU backend,
+the plan is a [`GPUBatchedDCTPlan`](@ref) instead.
 
 Apply it with `mul!(Y, p, X)`: segment `f` of the source `X` (its values for
 `plan_chebyshev_transform`, its coefficients for `plan_ichebyshev_transform`) is transformed
@@ -117,7 +126,7 @@ nothing. Plans are immutable and may be used from any number of threads at once.
 
 Properties: `segments`, `ordering`, `flags`, `ntasks` (as given), `tasks` (as used).
 """
-struct BatchedDCTPlan{K <: TransformKind, T <: Union{Float32, Float64}, M, P}
+struct BatchedDCTPlan{K <: TransformKind, T <: Union{Float32, Float64}, M, P} <: AbstractBatchedDCTPlan{K, T, M}
     segments::Segments
     plans::Vector{DCTPlan{K, T, M, P}}   # one per class: the segments of one (N, n)
     class::Vector{Int}                   # each segment's class
@@ -132,36 +141,44 @@ struct BatchedDCTPlan{K <: TransformKind, T <: Union{Float32, Float64}, M, P}
 end
 
 # where the segments' inputs and outputs start, and their lengths
-_input_starts(p::BatchedDCTPlan{<:ForwardKind}) = p.segments.value_starts
-_input_starts(p::BatchedDCTPlan{<:InverseKind}) = p.segments.coefficient_starts
-_output_starts(p::BatchedDCTPlan{<:ForwardKind}) = p.segments.coefficient_starts
-_output_starts(p::BatchedDCTPlan{<:InverseKind}) = p.segments.value_starts
-_input_lengths(p::BatchedDCTPlan{<:ForwardKind}) = p.segments.N
-_input_lengths(p::BatchedDCTPlan{<:InverseKind}) = p.segments.n
-_output_lengths(p::BatchedDCTPlan{<:ForwardKind}) = p.segments.n
-_output_lengths(p::BatchedDCTPlan{<:InverseKind}) = p.segments.N
+_input_starts(p::AbstractBatchedDCTPlan{<:ForwardKind}) = p.segments.value_starts
+_input_starts(p::AbstractBatchedDCTPlan{<:InverseKind}) = p.segments.coefficient_starts
+_output_starts(p::AbstractBatchedDCTPlan{<:ForwardKind}) = p.segments.coefficient_starts
+_output_starts(p::AbstractBatchedDCTPlan{<:InverseKind}) = p.segments.value_starts
+_input_lengths(p::AbstractBatchedDCTPlan{<:ForwardKind}) = p.segments.N
+_input_lengths(p::AbstractBatchedDCTPlan{<:InverseKind}) = p.segments.n
+_output_lengths(p::AbstractBatchedDCTPlan{<:ForwardKind}) = p.segments.n
+_output_lengths(p::AbstractBatchedDCTPlan{<:InverseKind}) = p.segments.N
 
 ################################################################################
 # Construction
 
-plan_chebyshev_transform(X::AbstractVector, s::Segments; kwargs...) =
-    plan_chebyshev_transform(eltype(X), s; kwargs...)
+# `backend`: nothing for the CPU; a GPU backend (KernelAbstractions) for a GPUBatchedDCTPlan.
+# Made from an array, the plan runs where the array is.
+plan_chebyshev_transform(X::AbstractVector, s::Segments; backend = _backend(X), kwargs...) =
+    plan_chebyshev_transform(eltype(X), s; backend, kwargs...)
 plan_chebyshev_transform(::Type{V}, s::Segments; ordering::Symbol = :increasing,
-                         flags::Integer = FFTW.ESTIMATE, ntasks::Integer = Threads.nthreads()) where V =
-    _batched_plan(ValuesToCoefficients, V, s, _check_ordering(ordering), flags, ntasks)
+                         flags::Integer = FFTW.ESTIMATE, ntasks::Integer = Threads.nthreads(),
+                         backend = nothing) where V =
+    _batched_plan(ValuesToCoefficients, V, s, _check_ordering(ordering), flags, ntasks, backend)
 
-plan_ichebyshev_transform(C::AbstractVector, s::Segments; kwargs...) =
-    plan_ichebyshev_transform(eltype(C), s; kwargs...)
+plan_ichebyshev_transform(C::AbstractVector, s::Segments; backend = _backend(C), kwargs...) =
+    plan_ichebyshev_transform(eltype(C), s; backend, kwargs...)
 plan_ichebyshev_transform(::Type{V}, s::Segments; ordering::Symbol = :increasing,
-                          flags::Integer = FFTW.ESTIMATE, ntasks::Integer = Threads.nthreads()) where V =
-    _batched_plan(CoefficientsToValues, V, s, _check_ordering(ordering), flags, ntasks)
+                          flags::Integer = FFTW.ESTIMATE, ntasks::Integer = Threads.nthreads(),
+                          backend = nothing) where V =
+    _batched_plan(CoefficientsToValues, V, s, _check_ordering(ordering), flags, ntasks, backend)
 
-plan_dct2(X::AbstractVector, s::Segments; kwargs...) = plan_dct2(eltype(X), s; kwargs...)
-plan_dct2(::Type{V}, s::Segments; flags::Integer = FFTW.ESTIMATE, ntasks::Integer = Threads.nthreads()) where V =
-    _batched_plan(DCT2, V, _check_square(s), :none, flags, ntasks)
-plan_dct3(X::AbstractVector, s::Segments; kwargs...) = plan_dct3(eltype(X), s; kwargs...)
-plan_dct3(::Type{V}, s::Segments; flags::Integer = FFTW.ESTIMATE, ntasks::Integer = Threads.nthreads()) where V =
-    _batched_plan(DCT3, V, _check_square(s), :none, flags, ntasks)
+plan_dct2(X::AbstractVector, s::Segments; backend = _backend(X), kwargs...) =
+    plan_dct2(eltype(X), s; backend, kwargs...)
+plan_dct2(::Type{V}, s::Segments; flags::Integer = FFTW.ESTIMATE, ntasks::Integer = Threads.nthreads(),
+          backend = nothing) where V =
+    _batched_plan(DCT2, V, _check_square(s), :none, flags, ntasks, backend)
+plan_dct3(X::AbstractVector, s::Segments; backend = _backend(X), kwargs...) =
+    plan_dct3(eltype(X), s; backend, kwargs...)
+plan_dct3(::Type{V}, s::Segments; flags::Integer = FFTW.ESTIMATE, ntasks::Integer = Threads.nthreads(),
+          backend = nothing) where V =
+    _batched_plan(DCT3, V, _check_square(s), :none, flags, ntasks, backend)
 
 function _check_square(s::Segments)
     s.n == s.N || throw(ArgumentError("the orthonormal DCTs keep every coefficient: n must equal N for every segment"))
@@ -169,8 +186,9 @@ function _check_square(s::Segments)
 end
 
 function _batched_plan(::Type{K}, ::Type{V}, s::Segments, ordering::Symbol, flags::Integer,
-                       ntasks::Integer) where {K, V}
+                       ntasks::Integer, backend) where {K, V}
     T, M = _check_value_type(V)
+    backend === nothing || return _gpu_batched_plan(backend, K, T, Val(M), s, ordering)
     ntasks >= 1 || throw(ArgumentError("ntasks must be ≥ 1, got $ntasks"))
     return _batched_plan(K, T, Val(M), s, ordering, UInt32(flags), Int(ntasks))
 end
@@ -218,6 +236,8 @@ function LinearAlgebra.mul!(Y::AbstractVector, p::BatchedDCTPlan{K, T, M}, X::Ab
     ry = _elements_per_value(eltype(Y), T, Val(M))
     _is_contiguous(X) || _throw_not_contiguous("source", X)
     _is_contiguous(Y) || _throw_not_contiguous("destination", Y)
+    _in_host_memory(X) || _throw_not_host("source", X)
+    _in_host_memory(Y) || _throw_not_host("destination", Y)
     Base.mightalias(X, Y) && throw(ArgumentError("the source and destination of a batched transform must not share memory"))
     _check_input_ranges(p, length(X), rx)
     _check_output_ranges(p, length(Y), ry)
@@ -289,8 +309,12 @@ _is_contiguous(A::StridedVector) = stride(A, 1) == 1
 _is_contiguous(::AbstractVector) = false
 @noinline _throw_not_contiguous(what::String, A) =
     throw(ArgumentError(lazy"the $what of a batched transform must be a contiguous vector (a Vector or a view of a range of one), got a $(typeof(A))"))
+# (a GPU array's pointer is a device pointer; folded at compile time)
+_in_host_memory(A::AbstractArray) = pointer(A) isa Ptr
+@noinline _throw_not_host(what::String, A) =
+    throw(ArgumentError(lazy"the $what is a $(typeof(A)), not in CPU memory: for GPU arrays, make the plan from a GPU array (with FFTL loaded, `using FFTL`)"))
 
-function _check_input_ranges(p::BatchedDCTPlan, len::Int, r::Int)
+function _check_input_ranges(p::AbstractBatchedDCTPlan, len::Int, r::Int)
     starts, lengths = _input_starts(p), _input_lengths(p)
     for f in eachindex(starts)
         last = starts[f] - 1 + r * lengths[f]
@@ -299,7 +323,7 @@ function _check_input_ranges(p::BatchedDCTPlan, len::Int, r::Int)
     return nothing
 end
 # the outputs, by where they start: each must start after the previous one ends
-function _check_output_ranges(p::BatchedDCTPlan, len::Int, r::Int)
+function _check_output_ranges(p::AbstractBatchedDCTPlan, len::Int, r::Int)
     starts, lengths = _output_starts(p), _output_lengths(p)
     previous, previous_end = 0, 0
     for f in p.output_order
@@ -324,11 +348,16 @@ _describe_batch(::Type{ValuesToCoefficients}, p) = "Chebyshev transforms (values
 _describe_batch(::Type{CoefficientsToValues}, p) = "inverse Chebyshev transforms (coefficients → values), $(p.ordering) points"
 _describe_batch(::Type{DCT2}, p) = "orthonormal DCT-IIs"
 _describe_batch(::Type{DCT3}, p) = "orthonormal DCT-IIIs"
-function Base.show(io::IO, p::BatchedDCTPlan{K, T, M}) where {K, T, M}
-    count, sizes, tasks = length(p.segments), length(p.plans), p.tasks
+function _show_batch(io::IO, p::AbstractBatchedDCTPlan{K, T, M}) where {K, T, M}
+    count = length(p.segments)
+    sizes = length(unique(zip(p.segments.N, p.segments.n)))
     elements = M == 1 ? "$T" : "elements of $M $T"
     print(io, "batch of ", count, " ", _describe_batch(K, p), ", of ", elements, ", in ",
-          sizes, sizes == 1 ? " size" : " sizes", " and ", tasks, tasks == 1 ? " task" : " tasks")
+          sizes, sizes == 1 ? " size" : " sizes")
+end
+function Base.show(io::IO, p::BatchedDCTPlan)
+    _show_batch(io, p)
+    print(io, " and ", p.tasks, p.tasks == 1 ? " task" : " tasks")
 end
 
 ################################################################################

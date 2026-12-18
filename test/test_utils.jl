@@ -58,3 +58,22 @@ function chebyshev_matrix(N::Integer; ordering::Symbol = :increasing)
 end
 # the orthonormal DCT-II matrix (its transpose is the DCT-III)
 dct_matrix(N::Integer) = [(k == 0 ? sqrt(1 / N) : sqrt(2 / N)) * cospi(k * (2j + 1) / (2N)) for k in 0:N-1, j in 0:N-1]
+
+# A random layout of segments with the given (N, n): in random order, with random gaps, in
+# arrays whose elements are 1/rx (values) and 1/rc (coefficients) of a value. Returns the
+# Segments and the lengths the two arrays need (with a little room at the end).
+function random_segments(sizes; rx = 1, rc = 1)
+    N, n = first.(sizes), last.(sizes)
+    function place(lengths, r)
+        starts, position = zeros(Int, length(lengths)), 1
+        for f in sortperm(rand(length(lengths)))
+            position += rand(0:2)
+            starts[f] = position
+            position += r * lengths[f]
+        end
+        return starts, position - 1 + rand(0:2)
+    end
+    value_starts, Lx = place(N, rx)
+    coefficient_starts, Lc = place(n, rc)
+    return Segments(N, value_starts, coefficient_starts; n), Lx, Lc
+end
