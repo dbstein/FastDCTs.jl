@@ -1,17 +1,14 @@
 # The lazily filled caches (src/lazy_cache.jl). Adapted from JellySim.jl
-# test/math/test_lazy_cache.jl, keeping the parts that concern LazyCache itself
-# and the DCT plan getters:
+# test/math/test_lazy_cache.jl:
 # - LazyCache refuses a key type that is not isbits, and every cache of the package is a LazyCache;
 # - `cache_index`: one index per type or symbol, stable, different for different objects;
 # - `@cached`: the first lookup builds, later ones return the same object; a build that waits
 #   (yields) while other tasks look the key up runs once, and every task gets its value;
 #   a build that throws leaves the key absent;
-# - no plan lookup allocates, through a function barrier.
+# - making a plan whose FFTW plan and twiddles exist allocates nothing, through a function barrier.
 
-@noinline lc_dct(::Type{T}, ::Type{ET}, N) where {T, ET} = FastDCTs.getPlannedDCT(T, ET, :values2modes, N)
-@noinline lc_idct(::Type{T}, ::Type{ET}, N) where {T, ET} = FastDCTs.getPlannedIDCT(T, ET, :modes2values, N)
-@noinline lc_rdct(::Type{T}, ::Type{ET}, N, n) where {T, ET} = FastDCTs.getPlannedRectangularDCT(T, ET, N, n)
-@noinline lc_ridct(::Type{T}, ::Type{ET}, N, n) where {T, ET} = FastDCTs.getPlannedRectangularIDCT(T, ET, N, n)
+@noinline lc_plan(::Type{V}, N, n) where V = plan_chebyshev_transform(V, N; n)
+@noinline lc_iplan(::Type{V}, N, n) where V = plan_ichebyshev_transform(V, N; n, ordering = :decreasing)
 # the bytes of a warm call, measured inside a barrier specialized on the call
 function lc_alloc(f::F) where F
     f(); f()
@@ -23,9 +20,9 @@ function test_lazy_cache()
         @testset "isbits keys only; every cache of the package" begin
             @test_throws ArgumentError FastDCTs.LazyCache{Tuple{Int, DataType}, Vector}()
             @test_throws ArgumentError FastDCTs.LazyCache{Tuple{Int, Symbol}, Vector}()
-            caches = [getfield(FastDCTs, n) for n in names(FastDCTs; all=true)
+            caches = [getfield(FastDCTs, n) for n in names(FastDCTs; all = true)
                       if isdefined(FastDCTs, n) && getfield(FastDCTs, n) isa FastDCTs.LazyCache]
-            @test length(caches) == 4
+            @test length(caches) == 2
             @test all(C -> isbitstype(keytype((@atomic C.table))), caches)
         end
 
@@ -49,10 +46,9 @@ function test_lazy_cache()
             @test FastDCTs.@cached(C, (9, 9), [1.0]) == [1.0]
         end
 
-        @testset "no lookup allocates" begin
-            calls = (() -> lc_dct(Float64, Float64, 16), () -> lc_idct(Float64, Float64, 16),
-                     () -> lc_rdct(Float64, Float64, 16, 12), () -> lc_ridct(Float64, Float64, 16, 12))
-            for f in calls
+        @testset "making a plan allocates nothing" begin
+            for f in (() -> lc_plan(Float64, 16, 16), () -> lc_iplan(Float64, 16, 12),
+                      () -> lc_plan(SVector{3, Float64}, 16, 12), () -> lc_iplan(DT, 16, 16))
                 @test lc_alloc(f) == 0
             end
         end

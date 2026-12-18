@@ -1,31 +1,28 @@
 """
     FastDCTs
 
-Non-allocating, thread-safe, ForwardDiff-differentiable FFT-based discrete cosine
-transforms (Type-II / Type-III) and Chebyshev values <-> coefficients transforms,
-including rectangular (truncating / zero-padding) variants.
+Fast discrete cosine transforms and Chebyshev transforms (values at the first-kind Chebyshev
+points ↔ Chebyshev coefficients), built on FFTW, of vectors whose elements are floats or bits
+types made of floats (`SVector`s, ForwardDiff `Dual`s, complex numbers). Planned once, then
+applied without allocating, from any number of threads.
 
-Extracted from JellySim.jl (src/math/fft_chebyshev.jl,
-src/math/fft_chebyshev_rectangular.jl, src/math/lazy_cache.jl).
+- [`plan_chebyshev_transform`](@ref), [`plan_ichebyshev_transform`](@ref), [`chebyshev_points`](@ref)
+- [`plan_dct2`](@ref), [`plan_dct3`](@ref)
 """
 module FastDCTs
 
 using LinearAlgebra
-using StaticArrays
-using ForwardDiff
+using AbstractFFTs
 using Bumper
 using FFTW
-using JLD2
 using UnsafeArrays: UnsafeArray
 
 include("lazy_cache.jl")
-include("fftw_plan_types.jl")
-include("fft_chebyshev.jl")
-include("fft_chebyshev_rectangular.jl")
+include("plans.jl")
+include("transforms.jl")
 include("chebyshev_points.jl")
 
-export PlannedDCT, getPlannedDCT, PlannedIDCT, getPlannedIDCT
-export PlannedRectangularDCT, getPlannedRectangularDCT, PlannedRectangularIDCT, getPlannedRectangularIDCT
+export plan_chebyshev_transform, plan_ichebyshev_transform, plan_dct2, plan_dct3
 export chebyshev_points
 
 end # module FastDCTs

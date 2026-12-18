@@ -1,40 +1,41 @@
 # FastDCTs.jl
 
-Non-allocating, thread-safe, ForwardDiff-differentiable FFT-based discrete cosine
-transforms, built on FFTW:
+Fast discrete cosine transforms and Chebyshev transforms, built on FFTW, for vectors whose
+elements are floats or bits types made of floats: `SVector`s, ForwardDiff `Dual`s (so the
+transforms are differentiable), complex numbers, your own structs. Planned once, then applied
+without allocating, from any number of threads.
 
-- `:typeII` / `:typeIII` — orthonormal DCT-II / DCT-III (match `FFTW.dct` / `FFTW.idct`)
-- `:values2modes` / `:modes2values` — values at the first-kind Chebyshev points
-  `cos((2j-1)π/2N)` ↔ Chebyshev coefficients, with the points in either order
-  (`ordering = :increasing`, the default, or `:decreasing`)
-- rectangular variants that truncate (`N` values → `Nsmall` coefficients) or zero-pad
-  (`Nsmall` coefficients → `N` values)
-
-Element types can be real scalars, `SVector{M, <:Real}` (batched), or `ForwardDiff.Dual`.
-Inputs and outputs can be any `AbstractVector` (views, ranges, Bumper arrays).
+- `plan_chebyshev_transform`: values at the `N` first-kind Chebyshev points
+  `cos((2j-1)π/2N)` → the first `n ≤ N` Chebyshev coefficients
+- `plan_ichebyshev_transform`: `n` coefficients (the rest taken as zero) → values at the
+  `N` points
+- `plan_dct2`, `plan_dct3`: the orthonormal DCT-II and DCT-III (as `FFTW.dct`, `FFTW.idct`)
+- `chebyshev_points`: the points, in either order (`ordering = :increasing`, the default,
+  or `:decreasing`, the usual one)
 
 ```julia
 using FastDCTs, LinearAlgebra
-x = chebyshev_points(16)                                  # increasing; ordering=:decreasing also
+x = chebyshev_points(16)                     # increasing
 f = exp.(x)
-p = getPlannedDCT(Float64, Float64, :values2modes, 16)   # cached, lock-free lookup
-c = similar(f); mul!(c, p, f)                             # f ≈ Σ c[k+1] T_k(x)
+p = plan_chebyshev_transform(f)              # or plan_chebyshev_transform(Float64, 16)
+c = p * f                                    # f ≈ Σ c[k+1] Tₖ(x)
+mul!(c, p, f)                                # without allocating
+p \ c ≈ f                                    # inv(p) is the inverse plan
 
-q = getPlannedDCT(Float64, Float64, :values2modes, 16; ordering=:decreasing)
-q * reverse(f) ≈ c                                        # true
+q = plan_chebyshev_transform(Float64, 16; n = 10, ordering = :decreasing)
+q * reverse(f) ≈ c[1:10]                     # true
 ```
 
-Every distinct set of arguments (including `ordering`, `flags`, `num_threads`) is a
-distinct cached plan.
+Plans are `AbstractFFTs.Plan`s. A plan depends only on the float type and the number of
+floats in an element, so one plan serves `SVector{5, Float64}` and `ForwardDiff.Dual`s of
+any tag with 4 partials. Making a plan is cheap once an FFTW plan with the same float type,
+element width, `N`, `flags` and `num_threads` exists (they are cached), but keep plans rather
+than making them in hot loops.
+
+Loading JLD2 enables saving plans (for example inside a saved simulation state): a plan is
+stored as its parameters and made again on loading.
 
 ## Provenance
 
-Extracted from JellySim.jl:
-
-| here | JellySim.jl |
-|---|---|
-| `src/fft_chebyshev.jl` | `src/math/fft_chebyshev.jl` (verbatim) |
-| `src/fft_chebyshev_rectangular.jl` | `src/math/fft_chebyshev_rectangular.jl` (verbatim) |
-| `src/lazy_cache.jl` | `src/math/lazy_cache.jl` (verbatim) |
-| `src/fftw_plan_types.jl` | plan-type constants from `src/math/fft_fourier.jl` |
-| `test/*` | `test/math/test_fft_chebyshev*.jl`, `test/math/test_lazy_cache.jl` (adapted) |
+Extracted from JellySim.jl (`src/math/fft_chebyshev.jl`, `src/math/fft_chebyshev_rectangular.jl`,
+`src/math/lazy_cache.jl` and their tests), then redesigned: see `docs/design/api-redesign.md`.

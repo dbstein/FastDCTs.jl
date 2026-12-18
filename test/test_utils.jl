@@ -1,47 +1,60 @@
-# Test helpers. assert_noalloc and myrand are copied from JellySim.jl
-# (test/test_utils.jl and src/utils/random.jl); the Chebyshev reference
-# functions replace JellySim's ChebyshevTPoints / ChebyshevVandermondeMatrix
-# so that the tests do not need Polynomials.jl.
+# Test helpers. assert_noalloc and myrand are adapted from JellySim.jl (test/test_utils.jl and
+# src/utils/random.jl).
 
 """
     assert_noalloc(f)
 
-Assert that `f()` allocates zero bytes. Calls `f()` once first to ensure the
-function is compiled, then checks `@allocated(f()) == 0`.
+Assert that `f()` allocates zero bytes. Calls `f()` once first to ensure the function is
+compiled, then checks `@allocated(f()) == 0`.
 """
 function assert_noalloc(f)
     f()
     @test @allocated(f()) == 0
 end
 
-myrand(::Type{T}) where T = rand(T)
-myrand(::Type{T}) where T <: SVector = rand(T)
-function myrand(::Type{ForwardDiff.Dual{F, T, M}}) where {F, T, M}
-    return ForwardDiff.Dual{F, T, M}(
-        rand(T),
-        ForwardDiff.Partials{M, T}(Tuple(rand(T) for _ in 1:M))
-    )
-end
-function myrand(::Type{T}, N::Int) where T
-    return T[myrand(T) for _ in 1:N]
+# A user type made of floats, with a field of size zero: transformable like an SVector{3}.
+struct Triple
+    a::Float64
+    bc::NTuple{2, Float64}
+    nothing_here::Tuple{}
 end
 
-# First-kind Chebyshev nodes cos((2j-1)π/2N) on [-1, 1], in increasing (default)
-# or decreasing order; computed independently of the package's chebyshev_points
-function ChebyshevTPoints(N::Integer, ::Type{T}=Float64; ordering::Symbol=:increasing) where T
-    x = cos.(T(π) * (2*(1:N) .- 1) / (2*N))
+const DT = ForwardDiff.Dual{Nothing, Float64, 4}
+
+# random values, with random partials for Duals
+myrand(::Type{T}) where T = rand(T)
+myrand(::Type{ForwardDiff.Dual{F, T, M}}) where {F, T, M} =
+    ForwardDiff.Dual{F, T, M}(rand(T), ForwardDiff.Partials{M, T}(ntuple(_ -> rand(T), M)))
+myrand(::Type{SVector{K, T}}) where {K, T} = SVector{K, T}(ntuple(_ -> myrand(T), K))
+myrand(::Type{Triple}) = Triple(rand(), (rand(), rand()), ())
+myrand(::Type{T}, N::Int) where T = T[myrand(T) for _ in 1:N]
+
+# The float type an element type is made of
+basefloat(::Type{T}) where T <: AbstractFloat = T
+basefloat(::Type{V}) where V = basefloat(fieldtype(V, 1))
+
+# The floats of a vector, as a matrix with one column per element; and flattened. Compare
+# vectors of Duals with these: ≈ on Duals compares only their values, not their partials.
+floats(v) = reshape(collect(reinterpret(basefloat(eltype(v)), collect(v))), :, length(v))
+flat(v) = vec(floats(v))
+
+# y is the matrix A applied to x, element by element and float by float, to the accuracy of
+# x's float type (compared in Float64)
+function matches(y, A, x)
+    T = basefloat(eltype(x))
+    return isapprox(Float64.(floats(y)), Float64.(floats(x)) * transpose(A);
+                    rtol = T === Float32 ? 1e-5 : 1e-13)
+end
+
+# First-kind Chebyshev points cos((2j-1)π/2N), and V[j, k+1] = Tₖ(xⱼ) (so V * c = values),
+# computed independently of the package
+function reference_points(N::Integer, ::Type{T} = Float64; ordering::Symbol = :increasing) where T
+    x = cos.(T(π) * (2 * (1:N) .- 1) / (2N))
     return ordering === :increasing ? reverse(x) : x
 end
-
-# V[i, k+1] = T_k(x_i) on the nodes above, so that V * f̂ = f
-function ChebyshevVandermondeMatrix(N::Integer, ::Type{T}=Float64; ordering::Symbol=:increasing) where T
-    x = ChebyshevTPoints(N, T; ordering)
-    return [cos(k * acos(xi)) for xi in x, k in 0:N-1]
+function chebyshev_matrix(N::Integer; ordering::Symbol = :increasing)
+    V = [cospi(k * (2j - 1) / (2N)) for j in 1:N, k in 0:N-1]
+    return ordering === :increasing ? V[end:-1:1, :] : V
 end
-
-# All the floats in a vector, flattened. Use to compare vectors of Duals:
-# ≈ on Duals compares only their values, not their partials.
-flat(v) = collect(reinterpret(basefloat(eltype(v)), collect(v)))
-basefloat(::Type{T}) where T <: AbstractFloat = T
-basefloat(::Type{<:SVector{N, T}}) where {N, T} = basefloat(T)
-basefloat(::Type{<:ForwardDiff.Dual{G, T}}) where {G, T} = basefloat(T)
+# the orthonormal DCT-II matrix (its transpose is the DCT-III)
+dct_matrix(N::Integer) = [(k == 0 ? sqrt(1 / N) : sqrt(2 / N)) * cospi(k * (2j + 1) / (2N)) for k in 0:N-1, j in 0:N-1]

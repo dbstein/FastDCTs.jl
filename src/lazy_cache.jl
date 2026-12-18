@@ -1,16 +1,18 @@
 ################################################################################
-# Lazily filled caches with lock-free reads and isbits keys (HOST_ISSUES #56)
+# Lazily filled caches with lock-free reads and isbits keys
 #
-# The planned transforms and the Chebyshev matrices are looked up on every call of the fiber
-# stages, often inside threaded loops. Two properties make such a lookup safe there:
-# - its key is isbits, so the lookup never puts the key on the heap. A key holding a type or a
+# Making a plan looks up its FFTW plan and twiddle factors, possibly in threaded hot loops. Two
+# properties make such a lookup safe there:
+# - its key is isbits, so the lookup never puts the key on the heap (a key holding a type or a
 #   symbol is a heap object wherever the lookup is not inlined, and whether it is depends on
-#   the order its callers were compiled in (#56: 32 bytes per fiber and call);
+#   the order its callers were compiled in);
 # - a reader never sees a table being modified: lookups read the current snapshot, which is
 #   never modified after it is published; an insert copies it under the lock, adds the entry
 #   and publishes the copy (a reader holding the old snapshot still reads a valid table).
-# Types and symbols enter keys as their `cache_index`. An insert copies the table: these
-# caches hold tens of entries and fill at startup.
+# Types and symbols enter keys as their `cache_index`. An insert copies the table: these caches
+# hold tens of entries and fill at startup.
+#
+# Adapted from JellySim.jl (src/math/lazy_cache.jl).
 
 """
     LazyCache{K, V}()
