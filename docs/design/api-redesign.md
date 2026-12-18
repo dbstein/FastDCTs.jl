@@ -23,7 +23,8 @@ Metal not yet) are implemented; the rest is a proposal.
   but it already limits how often it rebuilds its operators. If it turns out to matter: round
   each class's number of rows up to a few sizes (say powers of 2^(1/4), at most 19% extra
   work), padding with unused rows, so that nearby counts share kernels.
-- `Pkg.test()` stays under a minute; the GPU tests on JLArrays run on request (and in CI).
+- `Pkg.test()` stays under a minute; the GPU tests on JLArrays (`"gpu"`) and Aqua.jl's checks
+  (`"aqua"`) run on request, and in CI.
 
 ## What the measurements imply
 
@@ -286,5 +287,6 @@ many panels.
 2. CPU batches: `Segments`, classes, tasks taking pieces dynamically, JLD2. Done.
 3. GPU batches: gather/scatter kernels and FFTL, as an extension. Done; tested on CUDA and
    JLArrays, Metal still to run (test/metal).
-4. Documentation, CI (Julia 1.10, the minimum, and the latest release).
+4. Documentation, CI (Julia 1.10, the minimum, and the latest release). CI (GitHub Actions,
+   with the GPU tests on JLArrays and Aqua) done; repository github.com/dbstein/FastDCTs.jl.
 5. JellySim switch-over.

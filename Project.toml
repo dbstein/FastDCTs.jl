@@ -22,6 +22,7 @@ FastDCTsJLD2Ext = "JLD2"
 
 [compat]
 AbstractFFTs = "1.3"
+Aqua = "0.8"
 Bumper = "0.7"
 FFTL = "0.3.5"
 FFTW = "1.10"
@@ -37,6 +38,7 @@ UnsafeArrays = "1"
 julia = "1.10"
 
 [extras]
+Aqua = "4c88cf16-eb10-579e-8560-4a9242c79595"
 FFTL = "b53ef638-a7f0-46a4-97a9-16ee08a896af"
 ForwardDiff = "f6369f11-7733-5829-9624-2563aa707210"
 JLArrays = "27aeb0d3-9eb9-45fb-866b-73c2ecf80fcb"
@@ -45,4 +47,4 @@ StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["FFTL", "ForwardDiff", "JLArrays", "JLD2", "StaticArrays", "Test"]
+test = ["Aqua", "FFTL", "ForwardDiff", "JLArrays", "JLD2", "StaticArrays", "Test"]

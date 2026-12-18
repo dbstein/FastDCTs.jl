@@ -86,6 +86,21 @@ Loading JLD2 enables saving plans, batched or not (for example inside a saved si
 state): a plan is stored as its parameters and made again on loading. A GPU plan stores its
 backend, so loading it needs the GPU's package and FFTL.
 
+## Tests
+
+`Pkg.test("FastDCTs")` runs the CPU tests, in under a minute. Two more sets run on request:
+
+```julia
+Pkg.test("FastDCTs"; test_args = ["gpu", "aqua"])
+```
+
+- `"gpu"`: the GPU batches on JLArrays (GPU arrays in CPU memory, through the same kernels),
+  about 45 s more, mostly FFTL compiling.
+- `"aqua"`: [Aqua.jl](https://github.com/JuliaTesting/Aqua.jl)'s package checks, about 10 s.
+
+CI runs both, on Julia 1.10 and the latest release. On a real GPU, use the environments in
+`test/cuda` and `test/metal`; their `runtests.jl` say how.
+
 ## Provenance
 
 Extracted from JellySim.jl (`src/math/fft_chebyshev.jl`, `src/math/fft_chebyshev_rectangular.jl`,
