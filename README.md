@@ -97,15 +97,24 @@ julia --project=benchmark -t <cores> benchmark/run.jl
 
 **One vector, one thread.** FFTW's own DCT-II (`REDFT10`) of the same `Float64` vector is
 shown for comparison; it is the bare transform, without the scaling to Chebyshev coefficients.
+A value of m floats is m transforms (a `Dual{4}` is 5 floats: the value and 4 partials), and
+its time per transform is in parentheses.
 
-| N | FFTW's DCT-II, `Float64` | `Float64` | `SVector{3, Float64}` | `SVector{3, Dual{4, Float64}}` |
+| N | FFTW's DCT-II, `Float64` | `Float64` | `SVector{3, Float64}`, 3 transforms | `SVector{3, Dual{4, Float64}}`, 15 transforms |
 |---:|---:|---:|---:|---:|
-| 16 | 85.0 ns | 47.0 ns | 83.5 ns | 443 ns |
-| 32 | 111 ns | 66.2 ns | 157 ns | 814 ns |
-| 64 | 242 ns | 190 ns | 315 ns | 1.74 µs |
-| 128 | 472 ns | 397 ns | 663 ns | 3.92 µs |
-| 256 | 776 ns | 776 ns | 2.28 µs | 13.0 µs |
-| 1024 | 3.29 µs | 3.29 µs | 11.8 µs | 70.5 µs |
+| 16 | 85.0 ns | 47.0 ns | 83.5 ns (27.8 ns/transform) | 443 ns (29.5 ns/transform) |
+| 32 | 111 ns | 66.2 ns | 157 ns (52.3 ns/transform) | 814 ns (54.3 ns/transform) |
+| 64 | 242 ns | 190 ns | 315 ns (105 ns/transform) | 1.74 µs (116 ns/transform) |
+| 128 | 472 ns | 397 ns | 663 ns (221 ns/transform) | 3.92 µs (261 ns/transform) |
+| 256 | 776 ns | 776 ns | 2.28 µs (760 ns/transform) | 13.0 µs (867 ns/transform) |
+| 1024 | 3.29 µs | 3.29 µs | 11.8 µs (3.93 µs/transform) | 70.5 µs (4.70 µs/transform) |
+
+- Per transform, values of several floats are faster than `Float64` up to N = 128: the fixed
+  cost of a call is shared by more transforms, and the m transforms run side by side through
+  the same loops.
+- From N = 256 up they are slower, by up to 1.4×. The m transforms are done as one FFTW batch
+  of m interleaved FFTs, and from these sizes on that batch is slower than m separate FFTs of
+  contiguous data.
 
 **Batches.** Fibers with N drawn from 32, 64, 128 and 256 (120 on average): the values of all
 fibers in one `Vector{SVector{3, T}}` and their coefficients in one flat `Vector{T}`, fiber

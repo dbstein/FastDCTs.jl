@@ -36,21 +36,26 @@ basefloat(::Type{T}) where {T <: AbstractFloat} = T
 basefloat(::Type{ForwardDiff.Dual{G, T, P}}) where {G, T, P} = T
 
 # Values → coefficients for one vector, on one thread, against FFTW's own (unnormalized) DCT-II
-# of the same Float64 vector
+# of the same Float64 vector. A value of m floats is m transforms: its time is also given per
+# transform.
+transforms(::Type{V}) where V = sizeof(V) ÷ sizeof(Float64)
+header(::Type{V}) where V = transforms(V) == 1 ? typename(V) : "$(typename(V)), $(transforms(V)) transforms"
+cell(t, ::Type{V}) where V =
+    transforms(V) == 1 ? timestr(t) : "$(timestr(t)) ($(timestr(t / transforms(V)))/transform)"
 function single_transforms(Ns = (16, 32, 64, 128, 256, 1024))
     types = (Float64, SVector{3, Float64}, SVector{3, Dual4{Float64}})
-    println("| N | FFTW's DCT-II (`REDFT10`), Float64 | ", join(typename.(types), " | "), " |")
+    println("| N | FFTW's DCT-II (`REDFT10`), Float64 | ", join(header.(types), " | "), " |")
     println("|---:|---:|", repeat("---:|", length(types)))
     for N in Ns
         x, y = rand(N), zeros(N)
         f = FFTW.plan_r2r(x, FFTW.REDFT10)
-        times = [seconds(@be mul!($y, $f, $x) seconds = 0.5)]
+        cells = [timestr(seconds(@be mul!($y, $f, $x) seconds = 0.5))]
         for V in types
             p = plan_chebyshev_transform(V, N)
             v, c = randvalues(V, N), zeros(V, N)
-            push!(times, seconds(@be mul!($c, $p, $v) seconds = 0.5))
+            push!(cells, cell(seconds(@be mul!($c, $p, $v) seconds = 0.5), V))
         end
-        println("| $N | ", join(timestr.(times), " | "), " |")
+        println("| $N | ", join(cells, " | "), " |")
     end
 end
 
