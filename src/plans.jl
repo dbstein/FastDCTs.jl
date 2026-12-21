@@ -97,7 +97,7 @@ Properties: `N` (number of values), `n` (number of coefficients, `≤ N`), `orde
 given to FFTW).
 """
 struct DCTPlan{K <: TransformKind, T <: Union{Float32, Float64}, M, P} <: AbstractFFTs.Plan{T}
-    fft::P                         # in-place FFTW plan along dim 2 of an aligned M×N complex matrix
+    fft::P                         # FFTW real FFT (forward kinds) or its inverse, along the columns of N×M scratch
     twiddles::Vector{Complex{T}}   # scaled twiddle factors, the ordering's signs included
     N::Int                         # values
     n::Int                         # coefficients, 1 ≤ n ≤ N
@@ -216,16 +216,21 @@ end
 const _FFTW_PLANS = LazyCache{NTuple{6, Int}, Any}()    # (T, forward, M, N, flags, num_threads)
 const _TWIDDLES = LazyCache{NTuple{4, Int}, Any}()      # (T, kind, N, ordering)
 
+# The FFTW plans: the real-to-complex FFT along the columns of an N×M real matrix (forward
+# kinds) and the unnormalized complex-to-real one back (inverse kinds: the 1/N is in their
+# twiddles), out of place. Made with FFTW.jl's plan constructors, on the scratch matrices'
+# alignment (FFTW.plan_brfft would add PRESERVE_INPUT, which the scratch doesn't need, and
+# both plan functions plan on arrays of their own).
+_rfftw_plan(::Type{<:ForwardKind}, r::AbstractMatrix{T}, z, flags) where T =
+    FFTW.rFFTWPlan{T, FFTW.FORWARD, false, 2}(r, z, 1, flags, FFTW.NO_TIMELIMIT)
+_rfftw_plan(::Type{<:InverseKind}, r::AbstractMatrix{T}, z, flags) where T =
+    FFTW.rFFTWPlan{Complex{T}, FFTW.BACKWARD, false, 2}(z, r, 1, flags, FFTW.NO_TIMELIMIT)
+
 # The concrete FFTW plan types, asserted on lookups so that making a plan is type-stable.
-# The inverse kinds use the unnormalized backward FFT: the 1/N is in their twiddles.
-for T in (Float32, Float64)
-    forward = typeof(plan_fft!(zeros(Complex{T}, 1, 1), 2; flags = FFTW.ESTIMATE))
-    backward = typeof(plan_bfft!(zeros(Complex{T}, 1, 1), 2; flags = FFTW.ESTIMATE))
-    @eval _fftw_plan_type(::Type{$T}, ::Type{<:ForwardKind}) = $forward
-    @eval _fftw_plan_type(::Type{$T}, ::Type{<:InverseKind}) = $backward
+for T in (Float32, Float64), K in (ValuesToCoefficients, CoefficientsToValues)
+    plan_type = typeof(_rfftw_plan(K, zeros(T, 1, 1), zeros(Complex{T}, 1, 1), FFTW.ESTIMATE))
+    @eval _fftw_plan_type(::Type{$T}, ::Type{<:$(K <: ForwardKind ? ForwardKind : InverseKind)}) = $plan_type
 end
-_plan_fft!(::Type{<:ForwardKind}, A; kwargs...) = plan_fft!(A, 2; kwargs...)
-_plan_fft!(::Type{<:InverseKind}, A; kwargs...) = plan_bfft!(A, 2; kwargs...)
 
 function _fftw_plan(::Type{T}, ::Type{K}, M::Int, N::Int, flags::UInt32, num_threads::Int) where {T, K}
     key = (cache_index(T), Int(K <: ForwardKind), M, N, Int(flags), num_threads)
@@ -233,13 +238,14 @@ function _fftw_plan(::Type{T}, ::Type{K}, M::Int, N::Int, flags::UInt32, num_thr
            )::_fftw_plan_type(T, K)
 end
 function _make_fftw_plan(::Type{T}, ::Type{K}, M::Int, N::Int, flags::UInt32, num_threads::Int) where {T, K}
-    # Planned on an array with the alignment of the scratch buffers it is applied to (a plain
+    # Planned on matrices with the alignment of the scratch matrices it is applied to (a plain
     # Array may be only 16-byte aligned): see "Aligned scratch buffers" in transforms.jl.
-    store = Vector{UInt8}(undef, _aligned_nbytes(Complex{T}, M, N))
+    store = Vector{UInt8}(undef, _scratch_nbytes(T, M, N))
     return GC.@preserve store begin
-        A = _aligned_matrix(pointer(store), Complex{T}, M, N)
-        fill!(A, zero(Complex{T}))
-        _plan_fft!(K, A; flags, num_threads)
+        r, z = _scratch(pointer(store), T, M, N)
+        fill!(r, zero(T))
+        fill!(z, zero(Complex{T}))
+        FFTW.set_num_threads(() -> _rfftw_plan(K, r, z, flags), num_threads)
     end
 end
 

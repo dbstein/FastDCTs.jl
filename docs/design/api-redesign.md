@@ -75,9 +75,10 @@ p = plan_dct2(x); q = plan_dct3(x)                             # orthonormal; n 
   lock-free reads), so making a plan is two lookups and allocates nothing. The `getPlanned*`
   functions and the public caches are gone.
 - `flags` and `num_threads` (FFTW's own threads) stay as keywords.
-- The inverse uses FFTW's unnormalized `bfft` with 1/N folded into the twiddles. Measured against
-  the previous commit, single thread: inverse transforms 1.2–1.8× faster, forward 1.0–1.5×
-  (the element width is now a compile-time constant).
+- The inverse uses FFTW's unnormalized backward FFT with 1/N folded into the twiddles. Measured
+  against the previous commit, single thread: inverse transforms 1.2–1.8× faster, forward
+  1.0–1.5× (the element width is now a compile-time constant). (Since then the FFTs are real:
+  see "Real FFTs" below.)
 - Plans save with JLD2 through the extension `FastDCTsJLD2Ext`, as their parameters
   (`FastDCTs.SerializedDCTPlan`); loading makes them again.
 
@@ -272,13 +273,44 @@ many panels.
    precompile workload covers only its CPU plans; one for its GPU code would remove most of
    this. One to raise with FFTL.
 
+## Real FFTs
+
+The transforms first ran a complex FFT of length N on real data, the M transforms of a value
+interleaved (an M×N complex matrix, the FFT along its rows). They now run FFTW's
+real-to-complex FFT (forward kinds) and its complex-to-real inverse (inverse kinds), with each
+transform contiguous: an N×M real and an (N÷2+1)×M complex scratch matrix. The forward unload
+takes the modes past N÷2 from the conjugates of the frequencies below, and the inverse load
+writes only the first N÷2+1 of its conjugate-symmetric sequence.
+
+- Columns are padded to an odd number of 64-byte cache lines. With N = 1024 the columns of
+  the real matrix were exactly 8 KiB apart, all in the same few cache sets: the forward load of
+  15 columns took 7× as long, and FFTW's FFT and the unload over twice as long.
+- The FFTs skip FFTW.jl's argument checks (`FFTW.unsafe_execute!`, 5–10 ns a call): the scratch
+  matrices have the plan's sizes, strides and alignment by construction.
+- For values of several floats the forward unload takes the modes in pairs (k, N − k), which
+  share a frequency.
+- The forward load and the inverse unload run along the values two at a time. Along every
+  other value, LLVM vectorized them with AVX-512 gathers and scatters when the values are
+  behind a raw pointer (batches), 7× slower than scalar code. Batches also view each segment
+  as single vectors are viewed, with the width M in the type (`_segment`): with M a run-time
+  size, the loads still got gathers.
+- Measured against the complex version on a Xeon Gold 6244, one thread, time per transform:
+  1.3–2.6× faster from N = 256 up for every value type and both directions, and wide values
+  now cost the same per transform as `Float64` there (they were up to 1.4× slower). From N = 8
+  to 128 1.0–2.2× faster, a few within 3% either way. Slower: the forward transform of a
+  single `Float64` vector at N ≤ 32 (0.85–0.94×, up to 9 ns: FFTW's real-FFT kernels are not
+  vectorized at these sizes, its complex ones are), and `SVector{3, Float32}` forward at
+  N = 128 with FFTW's default plans (0.88×; with `MEASURE`, FFTW's real FFT of three Float64
+  columns at N = 128 is 1.3× faster than the complex one). Batches of 10⁴ fibers of
+  `SVector{3, Float64}` or `SVector{3, Dual{4}}` with N from 32 to 256: 1.2–1.25× faster on 1
+  and 8 tasks (they also move every value to and from memory, which didn't change).
+- `flags = FFTW.MEASURE` makes the transforms up to 1.5× faster again from N = 128 up (FFTW's
+  estimated plans are poor at some sizes), for tens to hundreds of milliseconds of planning per
+  size and element width. The default stays `ESTIMATE`: planning is instant, and the plan,
+  so the rounding, is the same in every run.
+
 ## Ideas for later
 
-- **A real-input FFT inside the Chebyshev transforms.** The transforms run a complex FFT of
-  length N on real data. FFTW's real-to-complex FFT (laid out with N contiguous, which the
-  load step could write) was 1.3–1.7× faster on the FFT part for N ≥ 128, but 1.1–1.5× slower
-  for N ≤ 64 (M = 1, 3, 15). The FFT is about half the time, so roughly 10–25% overall for
-  N ≥ 128, less below; an internal change, chosen per N.
 - **Faster GPU batches.** For 10⁵ fibers of `SVector{3, T}` (N from 32 to 256), the time of a
   call, its parts, and cuFFT's real FFT of the same matrices for reference, with the tiled
   gather and scatter (before tiling in parentheses):

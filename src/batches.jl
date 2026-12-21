@@ -134,7 +134,7 @@ struct BatchedDCTPlan{K <: TransformKind, T <: Union{Float32, Float64}, M, P} <:
     pieces::Vector{UnitRange{Int}}       # ranges of `order` of about equal work
     tasks::Int                           # the tasks that share the pieces, the calling one included
     output_order::Vector{Int}            # the segments by where their outputs start
-    maxN::Int                            # largest N: the size of the scratch matrices
+    maxN::Int                            # largest N: the size of the scratch
     ordering::Symbol
     flags::UInt32
     ntasks::Int                          # as given
@@ -246,7 +246,7 @@ function LinearAlgebra.mul!(Y::AbstractVector, p::BatchedDCTPlan{K, T, M}, X::Ab
         px, sx = Ptr{T}(pointer(X)), sizeof(eltype(X))
         py, sy = Ptr{T}(pointer(Y)), sizeof(eltype(Y))
         @no_escape begin
-            nbytes = _aligned_nbytes(Complex{T}, M, p.maxN)
+            nbytes = _scratch_nbytes(T, M, p.maxN)
             scratch = @alloc_ptr(p.tasks * nbytes)
             _run_pieces!(p, py, sy, px, sx, scratch, nbytes)
             nothing
@@ -255,7 +255,7 @@ function LinearAlgebra.mul!(Y::AbstractVector, p::BatchedDCTPlan{K, T, M}, X::Ab
     return Y
 end
 
-# Task t uses the scratch matrix at scratch + (t - 1) * nbytes.
+# Task t uses the scratch at scratch + (t - 1) * nbytes.
 function _run_pieces!(p::BatchedDCTPlan, py, sy, px, sx, scratch::Ptr, nbytes::Int)
     if p.tasks == 1
         for piece in p.pieces
@@ -281,19 +281,27 @@ function _take_pieces!(next::Threads.Atomic{Int}, p::BatchedDCTPlan, py, sy, px,
 end
 
 # The segments order[piece], from the source at px to the destination at py (elements of sx
-# and sy bytes), through the scratch matrix at `scratch`. Nothing is checked.
+# and sy bytes), through the scratch at `scratch`. Nothing is checked.
 function _run_piece!(p::BatchedDCTPlan{K, T, M}, piece::UnitRange{Int}, py::Ptr{T}, sy::Int,
                      px::Ptr{T}, sx::Int, scratch::Ptr) where {K, T, M}
     in_starts, out_starts = _input_starts(p), _output_starts(p)
     for i in piece
         f = p.order[i]
         q = p.plans[p.class[f]]
-        xr = UnsafeArray(px + (in_starts[f] - 1) * sx, (M, _input_length(q)))
-        yr = UnsafeArray(py + (out_starts[f] - 1) * sy, (M, _output_length(q)))
-        _transform!(yr, q, xr, _aligned_matrix(scratch, Complex{T}, M, q.N))
+        xr = _segment(T, Val(M), px + (in_starts[f] - 1) * sx, _input_length(q))
+        yr = _segment(T, Val(M), py + (out_starts[f] - 1) * sy, _output_length(q))
+        _transform!(yr, q, xr, _scratch(scratch, T, M, q.N)...)
     end
     return nothing
 end
+
+# The M×len real matrix of a segment of len values at ptr, viewed as for single vectors
+# (_as_real_matrix), with M in its type: with M a run-time size (an M×len UnsafeArray), LLVM
+# vectorized the loads along every other value with gathers, several times slower.
+@inline _segment(::Type{T}, ::Val{M}, ptr::Ptr{T}, len::Int) where {T, M} =
+    _as_real_matrix(T, Val(M), UnsafeArray(Ptr{NTuple{M, T}}(ptr), (len,)))
+@inline _segment(::Type{T}, ::Val{1}, ptr::Ptr{T}, len::Int) where T =
+    _as_real_matrix(T, Val(1), UnsafeArray(ptr, (len,)))
 
 # How many elements of type E one value takes (folded at compile time): E must be made of T,
 # and of a number of floats that divides M.

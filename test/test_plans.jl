@@ -22,15 +22,15 @@ function test_plans()
     end
 
     @testset "FFTW plans" begin
-        # one forward FFTW plan for every forward kind, one unnormalized backward plan for the
-        # inverse kinds (no separate scaling pass)
+        # one real-to-complex FFTW plan for every forward kind, one unnormalized complex-to-real
+        # plan for the inverse kinds (no separate scaling pass)
         p = plan_chebyshev_transform(V, N)
         @test plan_dct2(V, N).fft === p.fft
         @test plan_chebyshev_transform(V, N; n = 5, ordering = :decreasing).fft === p.fft
         q = plan_ichebyshev_transform(V, N)
         @test q.fft === plan_dct3(V, N).fft
-        @test q.fft isa FFTW.cFFTWPlan{ComplexF64, FFTW.BACKWARD}
-        @test p.fft isa FFTW.cFFTWPlan{ComplexF64, FFTW.FORWARD}
+        @test q.fft isa FFTW.rFFTWPlan{ComplexF64, FFTW.BACKWARD}
+        @test p.fft isa FFTW.rFFTWPlan{Float64, FFTW.FORWARD}
     end
 
     @testset "AbstractFFTs interface" begin
