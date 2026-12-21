@@ -1,10 +1,12 @@
 # Batched transforms on GPUs (GPUBatchedDCTPlan), with FFTL's real DCTs and KernelAbstractions
 # kernels.
 #
-# Segments with the same (N, n) form a class. Each class has an (M·S) × N matrix in a scratch
-# buffer (S segments of that class, M floats per value): row (s-1)·M + m holds float m of the
-# values (or coefficients) of the class's s-th segment, which puts the segments next to each
-# other along the rows, the layout in which FFTL's DCTs along dimension 2 are fastest. A call:
+# Segments with the same (N, n) form a class. Each class has an N × (M·S) matrix in a scratch
+# buffer (S segments of that class, M floats per value): column (s-1)·M + m holds float m of the
+# values (or coefficients) of the class's s-th segment, so that FFTL's DCTs run along contiguous
+# columns. (In the transposed layout, rows (s-1)·M + m and DCTs along dimension 2, FFTL's DCT of
+# N = 256 for 25,000 segments of SVector{3, Float32} took 2–4× longer on an Apple M3 Max, by a
+# factor that changed with the number of rows.) A call:
 # 1. gather: one kernel copies every segment from the source into its class's matrix (inverse
 #    kinds: the coefficients scaled, the missing ones as zero);
 # 2. one FFTL DCT per class, into a second scratch buffer of the same layout (forward kinds:
@@ -13,16 +15,17 @@
 #    modes, scaled).
 # The ordering's signs ((-1)^k for coefficient k with :increasing points) go into the scaling.
 #
-# Gather and scatter are transposes: a segment's floats are contiguous in the source (value
-# after value), a column's in the matrix (segment after segment). Each workgroup moves one tile,
-# TS segments × TJ columns, through local memory, so that it reads and writes contiguous runs
-# of floats on both sides: M·TJ floats of each segment, M·TS of each column. (Without tiles, the
-# writes on one side came in pieces of M floats, 12 bytes for SVector{3, Float32}, and ran at
-# about half of copy speed.) The work per float is small enough to matter in Float32: each item
-# does all its loads before its stores, in unrolled code, with its index arithmetic in the class
-# table's integer type (Int32 when it fits). On an H100 the tiles alone were no faster than no
-# tiles for SVector{3, Float32}; with these changes the gather and scatter take a quarter less
-# time than without tiles.
+# Gather and scatter transpose each segment: in the source its floats go value after value (the
+# M floats of a value together), in the matrix column after column (float m of every value
+# together). Each workgroup moves one tile, TS segments × TJ values, through local memory, so
+# that it reads and writes contiguous runs of floats on both sides: M·TJ floats of each segment
+# in the source, TJ floats of each of the tile's M·TS columns in the matrix. The work per float is
+# small enough to matter in Float32: each item does all its loads before its stores, in unrolled
+# code, with its index arithmetic in the class table's integer type (Int32 when it fits). With
+# the transposed layout (above), measured on an H100: without tiles the writes on one side came
+# in pieces of M floats, 12 bytes for SVector{3, Float32}, and ran at about half of copy speed;
+# the tiles alone were no faster than no tiles; with the other changes the gather and scatter
+# took a quarter less time than without tiles.
 module FastDCTsFFTLExt
 
 using FastDCTs: FastDCTs, Segments, GPUBatchedDCTPlan, ValuesToCoefficients, CoefficientsToValues,
@@ -49,10 +52,10 @@ const COUNT = 7         # S, its number of segments
 # Work-items per workgroup of the gather and scatter
 const GROUP = 256
 
-# A tile of the gather and scatter: TS segments × TJ columns, about 2048 floats: 32 columns
+# A tile of the gather and scatter: TS segments × TJ values, about 2048 floats: 32 values
 # (fewer for values of more than 64 floats) and as many segments as fit. Its segments are runs
-# of M·TJ floats in the source or destination, its columns runs of M·TS floats in the class's
-# matrix (for SVector{3}: 96 and 63). Smaller tiles were slower, in Float32 especially.
+# of M·TJ floats in the source or destination, its M·TS columns in the class's matrix runs of TJ
+# floats (for SVector{3}: 96 and 32). Smaller tiles were slower, in Float32 especially.
 function _tile_shape(M::Int)
     TJ = clamp(fld(2048, M), 1, 32)
     return (max(1, fld(2048, M * TJ)), TJ)
@@ -70,9 +73,9 @@ struct Execution{I, R, A, X, P}
     scatter_tiles::Int
     input::A              # device scratch: the gathered inputs of all classes
     output::A             # device scratch: their DCTs
-    inputs::Vector{X}     # per class: its (M·S) × N matrix in `input`
+    inputs::Vector{X}     # per class: its N × (M·S) matrix in `input`
     outputs::Vector{X}    # and in `output`
-    ffts::Vector{P}       # per class: FFTL's DCT along dimension 2
+    ffts::Vector{P}       # per class: FFTL's DCT along dimension 1
 end
 
 # The scales of coefficient 0 and of the others, between the coefficients and FFTL's DCTs:
@@ -127,10 +130,10 @@ function FastDCTs._gpu_batched_plan(backend::KA.Backend, ::Type{K}, ::Type{T}, :
     input = KA.zeros(backend, T, base)
     output = KA.zeros(backend, T, base)
     matrix(buffer, c) = (S = classes[COUNT, c]; N = classes[SIZE_N, c]; b = classes[BASE, c];
-                         reshape(view(buffer, b+1:b+M*S*N), M * S, N))
+                         reshape(view(buffer, b+1:b+M*S*N), N, M * S))
     inputs = [matrix(input, c) for c in eachindex(sizes)]
     outputs = [matrix(output, c) for c in eachindex(sizes)]
-    ffts = [FFTL.plan_ka_r2r(backend, T, size(inputs[c]), (_fftl_kind(K),); region = 2:2)
+    ffts = [FFTL.plan_ka_r2r(backend, T, size(inputs[c]), (_fftl_kind(K),); region = 1:1)
             for c in eachindex(sizes)]
     exec = Execution(_to_device(backend, I.(classes)), _to_device(backend, I.(table)),
                      _to_device(backend, scales), gather_end, scatter_end, input, output,
@@ -195,8 +198,8 @@ end
     @inbounds (k == 0 ? scales[1, c] : scales[2, c]) * ifelse(flip & isodd(k), -1, 1)
 
 # The tile of workgroup `group` (0-based) of the gather or scatter: its class c, the class's N,
-# n and S, the tile's first segment s0 and first column j0 (0-based), and its numbers of
-# segments and of columns. The class's matrix has `wide ? N : n` columns to cover.
+# n and S, the tile's first segment s0 and first value j0 (0-based), and its numbers of
+# segments and of values. The class's matrix has `wide ? N : n` values to cover.
 @inline function _tile(classes, which::Int, group, ::Val{TS}, ::Val{TJ}, wide::Bool) where {TS, TJ}
     I = eltype(classes)
     c, t = _class_of(classes, which, group % I)
@@ -207,14 +210,15 @@ end
     return c, N, n, S, s0, j0, min(I(TS), S - s0), min(I(TJ), width - j0)
 end
 
-# In local memory a tile is an (M·TS) × TJ matrix, laid out as in the class's matrix: float m of
-# column jl of the tile's sl-th segment at sl·M + m + M·TS·jl (0-based). Each phase below is
+# In local memory a tile is an (M·TS) × TJ matrix: float m of value jl of the tile's sl-th
+# segment at sl·M + m + M·TS·jl (0-based); its row sl·M + m is a run of TJ floats of the class's
+# matrix, in column (s0 + sl)·M + m. Each phase below is
 # done by the GROUP work-items of a workgroup, item `item` (0-based) taking the tile's floats
 # item, item + GROUP, …; the phases recompute the tile from `group`, so nothing but the tile
 # lives across @synchronize.
 
 # Gather, phase 1: the tile's segments from the source, M·TJ contiguous floats each (the
-# columns the source has: n for inverse kinds). All of an item's loads come before its stores,
+# values the source has: n for inverse kinds). All of an item's loads come before its stores,
 # so that many loads are in flight at once.
 @inline function _gather_read!(tile, x, classes, members, ::Val{M}, ts::Val{TS}, tj::Val{TJ},
                                ::Val{inverse}, E, group, item) where {M, TS, TJ, inverse}
@@ -239,46 +243,44 @@ end
     return nothing
 end
 
-# Gather, phase 2: the tile's columns into the class's matrix, M·TS contiguous floats each
+# Gather, phase 2: the tile into the class's matrix, M·TS runs of TJ contiguous floats
 # (inverse kinds: scaled, and zero past the n coefficients).
 @inline function _gather_write!(buffer, tile, classes, scales, ::Val{M}, ts::Val{TS}, tj::Val{TJ},
                                 ::Val{inverse}, flip::Bool, group, item) where {M, TS, TJ, inverse}
     I = eltype(classes)
     c, N, n, S, s0, j0, ns, nj = _tile(classes, GATHER_END, group, ts, tj, true)
     nr = clamp((inverse ? n : N) - j0, zero(I), nj)
-    @inbounds base = classes[BASE, c] + s0 * I(M) + one(I)
+    @inbounds base = classes[BASE, c] + s0 * I(M) * N + j0 + one(I)
     it = item % I
     ntuple(@inline(k -> begin
-        jl, r = divrem(it + I((k - 1) * GROUP), I(M * TS))
-        if jl < nj && r < I(M) * ns
-            j = j0 + jl
+        r, jl = divrem(it + I((k - 1) * GROUP), I(TJ))
+        if r < I(M) * ns && jl < nj
             v = jl < nr ? (@inbounds tile[r + I(M * TS) * jl + one(I)]) : zero(eltype(buffer))
             if inverse
-                v *= _scale(scales, c, j, flip)
+                v *= _scale(scales, c, j0 + jl, flip)
             end
-            @inbounds buffer[base + r + j * (I(M) * S)] = v
+            @inbounds buffer[base + r * N + jl] = v
         end
         nothing
     end), Val(cld(M * TS * TJ, GROUP)))
     return nothing
 end
 
-# Scatter, phase 1: the tile's columns from the class's matrix, M·TS contiguous floats each
-# (forward kinds: the first n, scaled). Loads first, as in the gather.
+# Scatter, phase 1: the tile from the class's matrix, M·TS runs of TJ contiguous floats
+# (forward kinds: of the first n coefficients, scaled). Loads first, as in the gather.
 @inline function _scatter_read!(tile, buffer, classes, scales, ::Val{M}, ts::Val{TS}, tj::Val{TJ},
                                 ::Val{forward}, flip::Bool, group, item) where {M, TS, TJ, forward}
     I = eltype(classes)
     c, N, n, S, s0, k0, ns, nk = _tile(classes, SCATTER_END, group, ts, tj, !forward)
-    @inbounds base = classes[BASE, c] + s0 * I(M) + one(I)
+    @inbounds base = classes[BASE, c] + s0 * I(M) * N + k0 + one(I)
     it = item % I
     v = ntuple(@inline(i -> begin
-        kl, r = divrem(it + I((i - 1) * GROUP), I(M * TS))
-        @inbounds kl < nk && r < I(M) * ns ?
-            buffer[base + r + (k0 + kl) * (I(M) * S)] : zero(eltype(tile))
+        r, kl = divrem(it + I((i - 1) * GROUP), I(TJ))
+        @inbounds r < I(M) * ns && kl < nk ? buffer[base + r * N + kl] : zero(eltype(tile))
     end), Val(cld(M * TS * TJ, GROUP)))
     ntuple(@inline(i -> begin
-        kl, r = divrem(it + I((i - 1) * GROUP), I(M * TS))
-        if kl < nk && r < I(M) * ns
+        r, kl = divrem(it + I((i - 1) * GROUP), I(TJ))
+        if r < I(M) * ns && kl < nk
             @inbounds tile[r + I(M * TS) * kl + one(I)] =
                 forward ? v[i] * _scale(scales, c, k0 + kl, flip) : v[i]
         end
