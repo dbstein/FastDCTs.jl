@@ -5,7 +5,8 @@
 #     julia --project=benchmark -e 'using Pkg; Pkg.instantiate()'     # once
 #     julia --project=benchmark -t <cores> benchmark/run.jl
 #
-# Prints markdown tables of median times (Chairmarks).
+# Prints markdown tables of median times (Chairmarks). Plans are made with the default flags,
+# FFTW.MEASURE, and so is FFTW's own DCT-II they are compared with.
 
 using FastDCTs, LinearAlgebra, StaticArrays, ForwardDiff, FFTW, Chairmarks, Statistics, Printf, Random
 using CUDA
@@ -48,7 +49,7 @@ function single_transforms(Ns = (16, 32, 64, 128, 256, 1024))
     println("|---:|---:|", repeat("---:|", length(types)))
     for N in Ns
         x, y = rand(N), zeros(N)
-        f = FFTW.plan_r2r(x, FFTW.REDFT10)
+        f = FFTW.plan_r2r(x, FFTW.REDFT10; flags = FFTW.MEASURE)      # planned as our default plans are
         cells = [timestr(seconds(@be mul!($y, $f, $x) seconds = 0.5))]
         for V in types
             p = plan_chebyshev_transform(V, N)

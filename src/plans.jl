@@ -116,7 +116,7 @@ _output_length(p::DCTPlan{<:InverseKind}) = p.N
 # Construction
 
 """
-    plan_chebyshev_transform(x::AbstractVector; n = length(x), ordering = :increasing, flags = FFTW.ESTIMATE, num_threads = 1)
+    plan_chebyshev_transform(x::AbstractVector; n = length(x), ordering = :increasing, flags = FFTW.MEASURE, num_threads = 1)
     plan_chebyshev_transform(V::Type, N::Integer; n = N, ordering, flags, num_threads)
 
 Plan the transform from the values of a function at the `N` first-kind Chebyshev points
@@ -127,11 +127,18 @@ a type made of floats, see [`DCTPlan`](@ref).
 
 - `ordering`: the order of the points, `:increasing` (from `-cos(π/2N)` to `cos(π/2N)`) or
   `:decreasing` (`xⱼ = cos((2j-1)π/2N)`, `j = 1..N`, the usual one)
-- `flags`, `num_threads`: FFTW planner flags and threads
+- `flags`, `num_threads`: FFTW planner flags and threads, see below
 
 Making a plan is cheap after the first one with the same `eltype`'s float type and width, `N`,
 `flags` and `num_threads`, whose FFTW plan it shares. Keep plans rather than making them in a
 hot loop.
+
+With the default `flags = FFTW.MEASURE`, FFTW times several algorithms when the first plan of
+a float type, element width and `N` is made (tens to hundreds of milliseconds, once per
+session) and keeps the fastest: from `N = 128` up, as much as 1.5× faster than the one
+`FFTW.ESTIMATE` picks without timing. Which algorithm is fastest can change from run to run,
+and with it the rounding of the results. For results that are the same in every run, and
+plans made at once, pass `flags = FFTW.ESTIMATE`.
 
 # Examples
 ```jldoctest
@@ -150,11 +157,11 @@ See also: [`plan_ichebyshev_transform`](@ref), [`chebyshev_points`](@ref)
 plan_chebyshev_transform(x::AbstractVector; n::Integer = length(x), kwargs...) =
     plan_chebyshev_transform(eltype(x), length(x); n, kwargs...)
 plan_chebyshev_transform(::Type{V}, N::Integer; n::Integer = N, ordering::Symbol = :increasing,
-                         flags::Integer = FFTW.ESTIMATE, num_threads::Integer = 1) where V =
+                         flags::Integer = FFTW.MEASURE, num_threads::Integer = 1) where V =
     _plan(ValuesToCoefficients, V, N, n, _check_ordering(ordering), flags, num_threads)
 
 """
-    plan_ichebyshev_transform(c::AbstractVector; N = length(c), ordering = :increasing, flags = FFTW.ESTIMATE, num_threads = 1)
+    plan_ichebyshev_transform(c::AbstractVector; N = length(c), ordering = :increasing, flags = FFTW.MEASURE, num_threads = 1)
     plan_ichebyshev_transform(V::Type, N::Integer; n = N, ordering, flags, num_threads)
 
 Plan the transform from `n` Chebyshev coefficients (`length(c)` in the first form) to the
@@ -165,11 +172,11 @@ with the same arguments; see there for the keywords.
 plan_ichebyshev_transform(c::AbstractVector; N::Integer = length(c), kwargs...) =
     plan_ichebyshev_transform(eltype(c), N; n = length(c), kwargs...)
 plan_ichebyshev_transform(::Type{V}, N::Integer; n::Integer = N, ordering::Symbol = :increasing,
-                          flags::Integer = FFTW.ESTIMATE, num_threads::Integer = 1) where V =
+                          flags::Integer = FFTW.MEASURE, num_threads::Integer = 1) where V =
     _plan(CoefficientsToValues, V, N, n, _check_ordering(ordering), flags, num_threads)
 
 """
-    plan_dct2(x::AbstractVector; flags = FFTW.ESTIMATE, num_threads = 1)
+    plan_dct2(x::AbstractVector; flags = FFTW.MEASURE, num_threads = 1)
     plan_dct2(V::Type, N::Integer; flags, num_threads)
     plan_dct3(x::AbstractVector; flags, num_threads)
     plan_dct3(V::Type, N::Integer; flags, num_threads)
@@ -178,11 +185,11 @@ Plan the orthonormal DCT-II (`plan_dct2`, as `FFTW.dct`) or DCT-III (`plan_dct3`
 as `FFTW.idct`) of length `N`, for elements of type `V`, see [`DCTPlan`](@ref).
 """
 plan_dct2(x::AbstractVector; kwargs...) = plan_dct2(eltype(x), length(x); kwargs...)
-plan_dct2(::Type{V}, N::Integer; flags::Integer = FFTW.ESTIMATE, num_threads::Integer = 1) where V =
+plan_dct2(::Type{V}, N::Integer; flags::Integer = FFTW.MEASURE, num_threads::Integer = 1) where V =
     _plan(DCT2, V, N, N, :none, flags, num_threads)
 @doc (@doc plan_dct2)
 plan_dct3(x::AbstractVector; kwargs...) = plan_dct3(eltype(x), length(x); kwargs...)
-plan_dct3(::Type{V}, N::Integer; flags::Integer = FFTW.ESTIMATE, num_threads::Integer = 1) where V =
+plan_dct3(::Type{V}, N::Integer; flags::Integer = FFTW.MEASURE, num_threads::Integer = 1) where V =
     _plan(DCT3, V, N, N, :none, flags, num_threads)
 
 function _check_ordering(ordering::Symbol)

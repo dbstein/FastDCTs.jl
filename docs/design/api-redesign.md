@@ -306,8 +306,10 @@ writes only the first N÷2+1 of its conjugate-symmetric sequence.
   and 8 tasks (they also move every value to and from memory, which didn't change).
 - `flags = FFTW.MEASURE` makes the transforms up to 1.5× faster again from N = 128 up (FFTW's
   estimated plans are poor at some sizes), for tens to hundreds of milliseconds of planning per
-  size and element width. The default stays `ESTIMATE`: planning is instant, and the plan,
-  so the rounding, is the same in every run.
+  size and element width. It is the default (the user's decision, 2026-12-21);
+  `flags = FFTW.ESTIMATE` gives instant planning and the same plan, so the same rounding, in
+  every run, which the docstrings and the README point out. The default `Pkg.test()` takes
+  51 s of tests with it (44 s before the real FFTs and `MEASURE`).
 
 ## Ideas for later
 

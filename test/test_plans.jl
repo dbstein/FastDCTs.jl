@@ -7,16 +7,16 @@ function test_plans()
     x = myrand(V, N)
 
     @testset "from an array or a type; keywords" begin
-        p = plan_chebyshev_transform(x; n = 20, ordering = :decreasing, flags = FFTW.MEASURE, num_threads = 2)
-        r = plan_chebyshev_transform(V, N; n = 20, ordering = :decreasing, flags = FFTW.MEASURE, num_threads = 2)
+        p = plan_chebyshev_transform(x; n = 20, ordering = :decreasing, flags = FFTW.ESTIMATE, num_threads = 2)
+        r = plan_chebyshev_transform(V, N; n = 20, ordering = :decreasing, flags = FFTW.ESTIMATE, num_threads = 2)
         @test typeof(p) === typeof(r)
-        @test (p.N, p.n, p.ordering, p.flags, p.num_threads) == (N, 20, :decreasing, FFTW.MEASURE, 2)
+        @test (p.N, p.n, p.ordering, p.flags, p.num_threads) == (N, 20, :decreasing, FFTW.ESTIMATE, 2)
         @test p.fft === r.fft && p.twiddles === r.twiddles               # shared
-        @test p.fft.flags == FFTW.MEASURE                                 # what FFTW was given
+        @test p.fft.flags == FFTW.ESTIMATE                                # what FFTW was given
         q = plan_ichebyshev_transform(zeros(V, 20); N, ordering = :decreasing)
         @test (q.N, q.n, q.ordering) == (N, 20, :decreasing)
         d = plan_chebyshev_transform(V, N)
-        @test (d.n, d.ordering, d.flags, d.num_threads) == (N, :increasing, FFTW.ESTIMATE, 1)
+        @test (d.n, d.ordering, d.flags, d.num_threads) == (N, :increasing, FFTW.MEASURE, 1)   # defaults
         @test d.fft !== p.fft                                             # other flags and threads
         @test plan_dct2(x).ordering === :none
     end
@@ -59,7 +59,7 @@ function test_plans()
     end
 
     @testset "JLD2" begin
-        p = plan_chebyshev_transform(V, N; n = 20, ordering = :decreasing, flags = FFTW.MEASURE)
+        p = plan_chebyshev_transform(V, N; n = 20, ordering = :decreasing, flags = FFTW.ESTIMATE)
         q = plan_ichebyshev_transform(T, N; num_threads = 2)
         r = plan_dct3(DT, 7)
         holder = (plans = [p], note = "inside a struct")

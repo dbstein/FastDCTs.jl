@@ -32,6 +32,13 @@ any tag with 4 partials. Making a plan is cheap once an FFTW plan with the same 
 element width, `N`, `flags` and `num_threads` exists (they are cached), but keep plans rather
 than making them in hot loops.
 
+**Planner flags and repeatable results.** By default (`flags = FFTW.MEASURE`) FFTW times
+several algorithms for the first plan of each float type, element width and `N` (tens to
+hundreds of milliseconds, once per session) and keeps the fastest. Which one wins can change
+from run to run, and with it the rounding of the results, in the last bits. Pass
+`flags = FFTW.ESTIMATE` for results that are the same in every run (and plans made at once):
+FFTW then picks its algorithm without timing, at up to 1.5× the transform time from `N = 128` up.
+
 ## Batches
 
 Many segments of long vectors, each transformed on its own, in one call, shared among tasks:
@@ -87,53 +94,55 @@ backend, so loading it needs the GPU's package and FFTL.
 
 ## Benchmarks
 
-Median times of values → coefficients (`n = N`, default plans), with Julia 1.12.6. CPU times
-are on an Intel Xeon 6960P. To reproduce, from the package directory:
+Median times of values → coefficients (`n = N`, default plans, so `FFTW.MEASURE`), with Julia
+1.12.6, on a workstation with two Intel Xeon Gold 6244 (16 cores) and an RTX A6000. To
+reproduce, from the package directory:
 
 ```
 julia --project=benchmark -e 'using Pkg; Pkg.instantiate()'
 julia --project=benchmark -t <cores> benchmark/run.jl
 ```
 
-**One vector, one thread.** FFTW's own DCT-II (`REDFT10`) of the same `Float64` vector is
-shown for comparison; it is the bare transform, without the scaling to Chebyshev coefficients.
-A value of m floats is m transforms (a `Dual{4}` is 5 floats: the value and 4 partials), and
-its time per transform is in parentheses.
+**One vector, one thread.** FFTW's own DCT-II (`REDFT10`, also planned with `FFTW.MEASURE`)
+of the same `Float64` vector is shown for comparison; it is the bare transform, without the
+scaling to Chebyshev coefficients. A value of m floats is m transforms (a `Dual{4}` is 5
+floats: the value and 4 partials), and its time per transform is in parentheses.
 
 | N | FFTW's DCT-II, `Float64` | `Float64` | `SVector{3, Float64}`, 3 transforms | `SVector{3, Dual{4, Float64}}`, 15 transforms |
 |---:|---:|---:|---:|---:|
-| 16 | 85.0 ns | 47.0 ns | 83.5 ns (27.8 ns/transform) | 443 ns (29.5 ns/transform) |
-| 32 | 111 ns | 66.2 ns | 157 ns (52.3 ns/transform) | 814 ns (54.3 ns/transform) |
-| 64 | 242 ns | 190 ns | 315 ns (105 ns/transform) | 1.74 µs (116 ns/transform) |
-| 128 | 472 ns | 397 ns | 663 ns (221 ns/transform) | 3.92 µs (261 ns/transform) |
-| 256 | 776 ns | 776 ns | 2.28 µs (760 ns/transform) | 13.0 µs (867 ns/transform) |
-| 1024 | 3.29 µs | 3.29 µs | 11.8 µs (3.93 µs/transform) | 70.5 µs (4.70 µs/transform) |
+| 16 | 139 ns | 73.8 ns | 130 ns (43.3 ns/transform) | 412 ns (27.4 ns/transform) |
+| 32 | 191 ns | 115 ns | 238 ns (79.3 ns/transform) | 943 ns (62.9 ns/transform) |
+| 64 | 284 ns | 176 ns | 443 ns (148 ns/transform) | 2.10 µs (140 ns/transform) |
+| 128 | 510 ns | 290 ns | 768 ns (256 ns/transform) | 3.83 µs (255 ns/transform) |
+| 256 | 944 ns | 512 ns | 1.50 µs (499 ns/transform) | 7.29 µs (486 ns/transform) |
+| 1024 | 4.22 µs | 2.24 µs | 6.37 µs (2.12 µs/transform) | 30.4 µs (2.02 µs/transform) |
 
-- Per transform, values of several floats are faster than `Float64` up to N = 128: the fixed
-  cost of a call is shared by more transforms, and the m transforms run side by side through
-  the same loops.
-- From N = 256 up they are slower, by up to 1.4×. The m transforms are done as one FFTW batch
-  of m interleaved FFTs, and from these sizes on that batch is slower than m separate FFTs of
-  contiguous data.
+- The Chebyshev transform of a `Float64` vector takes 50–60% of the time of FFTW's DCT-II.
+- Per transform, values of several floats are as fast as `Float64` or faster at every N: the
+  fixed cost of a call is shared by more transforms.
 
 **Batches.** Fibers with N drawn from 32, 64, 128 and 256 (120 on average): the values of all
 fibers in one `Vector{SVector{3, T}}` and their coefficients in one flat `Vector{T}`, fiber
-after fiber. CPU times are on 1 and on 18 cores; GPU times include waiting for the result, but
-not the first call's compilation (see [On GPUs](#on-gpus)).
+after fiber. CPU times are on 1 and on 16 cores of the workstation. GPU times include waiting
+for the result, but not the first call's compilation (see [On GPUs](#on-gpus)); the H100 and
+RTX PRO 6000 Blackwell were measured on other machines, with the same GPU code.
 
-| fibers | values | CPU, 1 thread | CPU, 18 threads | H100 | RTX PRO 6000 Blackwell |
-|---:|:---|---:|---:|---:|---:|
-| 10³ | `SVector{3, Float64}` | 1.28 ms | 243 µs | 41.5 µs | 61.3 µs |
-| 10⁴ | | 12.0 ms | 1.60 ms | 119 µs | 201 µs |
-| 10⁵ | | 159 ms | 14.0 ms | 1.07 ms | 2.79 ms |
-| 10³ | `SVector{3, Float32}` | 937 µs | 206 µs | 35.0 µs | 34.8 µs |
-| 10⁴ | | 9.71 ms | 1.53 ms | 86.8 µs | 66.4 µs |
-| 10⁵ | | 100 ms | 11.9 ms | 705 µs | 1.13 ms |
-| 10³ | `SVector{3, Dual{4, Float64}}` | 5.67 ms | 781 µs | 68.2 µs | 102 µs |
-| 10⁴ | | 64.5 ms | 4.53 ms | 482 µs | 1.09 ms |
-| 10⁵ | | 856 ms | 59.4 ms | 4.42 ms | 8.60 ms |
+| fibers | values | CPU, 1 thread | CPU, 16 threads | RTX A6000 | H100 | RTX PRO 6000 Blackwell |
+|---:|:---|---:|---:|---:|---:|---:|
+| 10³ | `SVector{3, Float64}` | 847 µs | 174 µs | 96.5 µs | 41.5 µs | 61.3 µs |
+| 10⁴ | | 12.8 ms | 2.12 ms | 593 µs | 119 µs | 201 µs |
+| 10⁵ | | 142 ms | 31.9 ms | 6.94 ms | 1.07 ms | 2.79 ms |
+| 10³ | `SVector{3, Float32}` | 702 µs | 137 µs | 36.3 µs | 35.0 µs | 34.8 µs |
+| 10⁴ | | 8.68 ms | 999 µs | 205 µs | 86.8 µs | 66.4 µs |
+| 10⁵ | | 120 ms | 16.4 ms | 2.81 ms | 705 µs | 1.13 ms |
+| 10³ | `SVector{3, Dual{4, Float64}}` | 4.87 ms | 620 µs | 276 µs | 68.2 µs | 102 µs |
+| 10⁴ | | 58.9 ms | 15.1 ms | 2.36 ms | 482 µs | 1.09 ms |
+| 10⁵ | | 599 ms | 164 ms | 19.9 ms | 4.42 ms | 8.60 ms |
 
-- The H100 is 9–18× faster than 18 cores for 10⁴ fibers and more, and 6–11× for 10³.
+- On 16 cores (two sockets) the workstation is 3.7–8.7× faster than on one, least for the
+  largest batches. On a single-socket Xeon 6960P, the previous version was 4.5–14× faster on
+  18 cores than on one, most for the largest batches.
+- The RTX A6000 is 2–8× faster than the 16 cores, the H100 4–37×.
 - In `Float32` the RTX PRO 6000 ties the H100 at 10³ fibers and is 1.3× faster at 10⁴, where
   its 128 MB L2 cache holds the whole batch. At 10⁵ it is 1.6× slower: it has less memory
   bandwidth (a plain copy moves 1.2–1.3 TB/s on it, 2.1 TB/s on the H100), and FFTL's DCTs,

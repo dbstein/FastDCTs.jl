@@ -98,7 +98,7 @@ A planned transform of kind `K` (see [`FastDCTs.TransformKind`](@ref)) of every 
 batch ([`Segments`](@ref)) at once, for values made of `M` values of the float type `T` (as
 for a [`DCTPlan`](@ref)), on the CPU. Made by the batch forms of the plan functions:
 
-    plan_chebyshev_transform(X::AbstractVector, s::Segments; ordering = :increasing, flags = FFTW.ESTIMATE, ntasks = Threads.nthreads())
+    plan_chebyshev_transform(X::AbstractVector, s::Segments; ordering = :increasing, flags = FFTW.MEASURE, ntasks = Threads.nthreads())
     plan_chebyshev_transform(V::Type, s::Segments; ordering, flags, ntasks, backend = nothing)
 
 and likewise `plan_ichebyshev_transform`, `plan_dct2` and `plan_dct3` (these two without
@@ -158,25 +158,25 @@ _output_lengths(p::AbstractBatchedDCTPlan{<:InverseKind}) = p.segments.N
 plan_chebyshev_transform(X::AbstractVector, s::Segments; backend = _backend(X), kwargs...) =
     plan_chebyshev_transform(eltype(X), s; backend, kwargs...)
 plan_chebyshev_transform(::Type{V}, s::Segments; ordering::Symbol = :increasing,
-                         flags::Integer = FFTW.ESTIMATE, ntasks::Integer = Threads.nthreads(),
+                         flags::Integer = FFTW.MEASURE, ntasks::Integer = Threads.nthreads(),
                          backend = nothing) where V =
     _batched_plan(ValuesToCoefficients, V, s, _check_ordering(ordering), flags, ntasks, backend)
 
 plan_ichebyshev_transform(C::AbstractVector, s::Segments; backend = _backend(C), kwargs...) =
     plan_ichebyshev_transform(eltype(C), s; backend, kwargs...)
 plan_ichebyshev_transform(::Type{V}, s::Segments; ordering::Symbol = :increasing,
-                          flags::Integer = FFTW.ESTIMATE, ntasks::Integer = Threads.nthreads(),
+                          flags::Integer = FFTW.MEASURE, ntasks::Integer = Threads.nthreads(),
                           backend = nothing) where V =
     _batched_plan(CoefficientsToValues, V, s, _check_ordering(ordering), flags, ntasks, backend)
 
 plan_dct2(X::AbstractVector, s::Segments; backend = _backend(X), kwargs...) =
     plan_dct2(eltype(X), s; backend, kwargs...)
-plan_dct2(::Type{V}, s::Segments; flags::Integer = FFTW.ESTIMATE, ntasks::Integer = Threads.nthreads(),
+plan_dct2(::Type{V}, s::Segments; flags::Integer = FFTW.MEASURE, ntasks::Integer = Threads.nthreads(),
           backend = nothing) where V =
     _batched_plan(DCT2, V, _check_square(s), :none, flags, ntasks, backend)
 plan_dct3(X::AbstractVector, s::Segments; backend = _backend(X), kwargs...) =
     plan_dct3(eltype(X), s; backend, kwargs...)
-plan_dct3(::Type{V}, s::Segments; flags::Integer = FFTW.ESTIMATE, ntasks::Integer = Threads.nthreads(),
+plan_dct3(::Type{V}, s::Segments; flags::Integer = FFTW.MEASURE, ntasks::Integer = Threads.nthreads(),
           backend = nothing) where V =
     _batched_plan(DCT3, V, _check_square(s), :none, flags, ntasks, backend)
 
