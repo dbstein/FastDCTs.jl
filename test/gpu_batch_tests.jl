@@ -4,10 +4,11 @@
 # (GPU arrays in CPU memory, run through the same kernels) when asked to; test/cuda and
 # test/metal with real GPUs. Needs FFTL loaded, and test_utils.jl.
 #
-# FFTL compiles its kernels on first use: about 20 s once, then 0.3-1 s for each new shape of
-# matrix it transforms, (number of segments of a size × floats per value) × N. `thorough =
-# false` is one value type on a few shapes, all reused (about 50 s on JLArrays, nearly all
-# compiling); the GPU runs are thorough.
+# Sizes N that are powers of two go through one kernel, the others through FFTL, which compiles
+# its kernels on first use: about 20 s once, then 0.3-1 s for each new shape of matrix it
+# transforms, (number of segments of a size × floats per value) × N. `thorough = false` is one
+# value type on a few shapes, all reused (about 50 s on JLArrays, nearly all compiling); the GPU
+# runs are thorough.
 
 # The largest difference between the floats of a and b, relative to the largest float of b.
 relative_error(a, b) = maximum(abs, flat(a) - flat(b)) / max(1, maximum(abs, flat(b)))
@@ -16,9 +17,13 @@ tolerance(::Type{Float32}) = 2e-6
 
 function test_gpu_batches(AT; floats = (Float64, Float32), thorough = true)
     backend = FastDCTs._backend(AT(zeros(Float32, 1)))
-    sizes = thorough ? [(1, 1), (2, 2), (2, 1), (5, 3), (16, 16), (16, 9), (16, 16), (33, 20), (64, 64),
-                        (64, 1), (64, 64), (7, 7), (128, 100)] :
-                       [(1, 1), (5, 3), (16, 16), (16, 9), (16, 16)]
+    # (N = 2, 4, 8, 16, 32, 64, 128: the FFT of the one-pass kernel without stages, with one
+    # radix-2 stage, one radix-2² pass, both, two passes, both again, three passes; 50 segments
+    # of N = 32: a class over several of its tiles, for every value type)
+    many = fill((32, 20), 50)
+    sizes = thorough ? [(1, 1), (2, 2), (2, 1), (4, 3), (8, 8), (5, 3), (16, 16), (16, 9), (16, 16), (33, 20),
+                        (64, 64), (64, 1), (64, 64), (7, 7), (128, 100), many...] :
+                       [(1, 1), (5, 3), (16, 16), (16, 9), (16, 16), many...]
     # (lean: the same FFTL shapes as the Chebyshev batches, which FFTL has compiled already)
     square = thorough ? [(N, N) for (N, _) in sizes] : [(1, 1), (5, 5), (16, 16), (16, 16)]
 
@@ -42,6 +47,7 @@ function test_gpu_batches(AT; floats = (Float64, Float32), thorough = true)
             p = plan_chebyshev_transform(V, s; ordering, ntasks = 1)
             q = plan_chebyshev_transform(V, s; ordering, backend)
             @test q isa FastDCTs.GPUBatchedDCTPlan
+            @test q.exec.onepass_tiles > length(unique(N for N in s.N if ispow2(N) && N > 1))
             @test typeof(inv(q)) === typeof(plan_ichebyshev_transform(V, s; ordering, backend))
             Cp = mul!(copy(C), p, X)
             Cd = AT(C)
@@ -53,6 +59,21 @@ function test_gpu_batches(AT; floats = (Float64, Float32), thorough = true)
             Xd = AT(X)
             mul!(Xd, inv(q), AT(C))
             @test relative_error(Array(Xd), Xp) < tol
+        end
+
+        # One-pass tiles grown to hold N = 1024 (with N = 8 in the same tiles), and past local
+        # memory, FFTL for N = 1024
+        @testset "one pass at the local-memory limit, $V" for V in (thorough ? (SVector{3, T}, SVector{3, DualT}) : ())
+            s, Lx, Lc = random_segments([(1024, 700), (8, 5)])
+            X, C = myrand(V, Lx), myrand(V, Lc)
+            q = plan_chebyshev_transform(V, s; backend)
+            @test (q.exec.gather_tiles > 0) == (sizeof(V) * 1024 > 32768)
+            Cd = AT(C)
+            mul!(Cd, q, AT(X))
+            @test relative_error(Array(Cd), mul!(copy(C), plan_chebyshev_transform(V, s; ntasks = 1), X)) < tol
+            Xd = AT(X)
+            mul!(Xd, inv(q), Cd)
+            @test relative_error(Array(Xd), mul!(copy(X), plan_ichebyshev_transform(V, s; ntasks = 1), Array(Cd))) < tol
         end
 
         @testset "orthonormal DCTs, $V" for (V, EX, EC) in (thorough ? cases : T === first(floats) ? cases[1:1] : [])
