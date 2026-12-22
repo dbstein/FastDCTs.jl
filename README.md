@@ -104,9 +104,11 @@ reproduce, from the package directory:
 ```
 julia --project=benchmark -e 'using Pkg; Pkg.instantiate()'
 julia --project=benchmark -t <cores> benchmark/run.jl        # add `gpu` for the GPU only
+julia --project=benchmark/metal -e 'using Pkg; Pkg.instantiate()'     # on a Mac, with Metal
+julia --project=benchmark/metal -t <performance cores> benchmark/run.jl
 ```
 
-The benchmark environment takes FFTL from its main branch (commit 648bc38: 0.3.5 and fixes since)
+The benchmark environments take FFTL from its main branch (commit 648bc38: 0.3.5 and fixes since)
 until its next release.
 
 **One vector, one thread.** FFTW's own DCT-II (`REDFT10`, also planned with `FFTW.MEASURE`)
@@ -131,36 +133,37 @@ floats: the value and 4 partials), and its time per transform is in parentheses.
 one flat `Vector{T}`, fiber after fiber, with N drawn from powers of two, which GPUs transform
 in one kernel, or from other sizes, which they transform through FFTL. CPU times are on 1 and
 on 16 cores of the workstation. GPU times include waiting for the result, but not the first
-call's compilation (see [On GPUs](#on-gpus)); the H100 and RTX PRO 6000 Blackwell were
-measured on other machines, with the same code.
+call's compilation (see [On GPUs](#on-gpus)); the H100, the RTX PRO 6000 Blackwell and the
+Apple M3 Max (40-core GPU, through Metal, with Julia 1.12.7) were measured on other machines,
+with the same code. Metal has no `Float64`, so the M3 Max has `Float32` times only.
 
 N from 32, 64, 128 and 256 (120 on average):
 
-| fibers | values | CPU, 1 thread | CPU, 16 threads | RTX A6000 | H100 | RTX PRO 6000 Blackwell |
-|---:|:---|---:|---:|---:|---:|---:|
-| 10³ | `SVector{3, Float64}` | 848 µs | 168 µs | 52.7 µs | 20.3 µs | 28.3 µs |
-| 10⁴ | | 12.8 ms | 2.12 ms | 395 µs | 82.6 µs | 155 µs |
-| 10⁵ | | 144 ms | 30.4 ms | 4.28 ms | 701 µs | 1.51 ms |
-| 10³ | `SVector{3, Float32}` | 724 µs | 137 µs | 16.9 µs | 19.3 µs | 16.9 µs |
-| 10⁴ | | 9.75 ms | 1.00 ms | 76.6 µs | 61.2 µs | 38.6 µs |
-| 10⁵ | | 121 ms | 16.3 ms | 786 µs | 511 µs | 482 µs |
-| 10³ | `SVector{3, Dual{4, Float64}}` | 5.83 ms | 550 µs | 217 µs | 41.7 µs | 85.9 µs |
-| 10⁴ | | 58.3 ms | 15.4 ms | 1.90 ms | 265 µs | 766 µs |
-| 10⁵ | | 604 ms | 167 ms | 17.4 ms | 2.42 ms | 5.99 ms |
+| fibers | values | CPU, 1 thread | CPU, 16 threads | RTX A6000 | H100 | RTX PRO 6000 Blackwell | Apple M3 Max (Metal) |
+|---:|:---|---:|---:|---:|---:|---:|---:|
+| 10³ | `SVector{3, Float64}` | 848 µs | 168 µs | 52.7 µs | 20.3 µs | 28.3 µs | — |
+| 10⁴ | | 12.8 ms | 2.12 ms | 395 µs | 82.6 µs | 155 µs | — |
+| 10⁵ | | 144 ms | 30.4 ms | 4.28 ms | 701 µs | 1.51 ms | — |
+| 10³ | `SVector{3, Float32}` | 724 µs | 137 µs | 16.9 µs | 19.3 µs | 16.9 µs | 178 µs |
+| 10⁴ | | 9.75 ms | 1.00 ms | 76.6 µs | 61.2 µs | 38.6 µs | 315 µs |
+| 10⁵ | | 121 ms | 16.3 ms | 786 µs | 511 µs | 482 µs | 1.40 ms |
+| 10³ | `SVector{3, Dual{4, Float64}}` | 5.83 ms | 550 µs | 217 µs | 41.7 µs | 85.9 µs | — |
+| 10⁴ | | 58.3 ms | 15.4 ms | 1.90 ms | 265 µs | 766 µs | — |
+| 10⁵ | | 604 ms | 167 ms | 17.4 ms | 2.42 ms | 5.99 ms | — |
 
 N from 48, 96, 160 and 224 (132 on average):
 
-| fibers | values | CPU, 1 thread | CPU, 16 threads | RTX A6000 | H100 | RTX PRO 6000 Blackwell |
-|---:|:---|---:|---:|---:|---:|---:|
-| 10³ | `SVector{3, Float64}` | 933 µs | 175 µs | 105 µs | 50.6 µs | 63.6 µs |
-| 10⁴ | | 15.1 ms | 2.45 ms | 966 µs | 194 µs | 459 µs |
-| 10⁵ | | 165 ms | 32.8 ms | 7.36 ms | 1.32 ms | 2.95 ms |
-| 10³ | `SVector{3, Float32}` | 804 µs | 151 µs | 43.0 µs | 44.3 µs | 37.8 µs |
-| 10⁴ | | 11.5 ms | 1.18 ms | 205 µs | 110 µs | 67.6 µs |
-| 10⁵ | | 138 ms | 18.7 ms | 2.04 ms | 814 µs | 1.04 ms |
-| 10³ | `SVector{3, Dual{4, Float64}}` | 5.64 ms | 644 µs | 405 µs | 88.8 µs | 155 µs |
-| 10⁴ | | 65.4 ms | 17.5 ms | 3.41 ms | 621 µs | 1.48 ms |
-| 10⁵ | | 666 ms | 180 ms | 26.2 ms | 5.66 ms | 10.6 ms |
+| fibers | values | CPU, 1 thread | CPU, 16 threads | RTX A6000 | H100 | RTX PRO 6000 Blackwell | Apple M3 Max (Metal) |
+|---:|:---|---:|---:|---:|---:|---:|---:|
+| 10³ | `SVector{3, Float64}` | 933 µs | 175 µs | 105 µs | 50.6 µs | 63.6 µs | — |
+| 10⁴ | | 15.1 ms | 2.45 ms | 966 µs | 194 µs | 459 µs | — |
+| 10⁵ | | 165 ms | 32.8 ms | 7.36 ms | 1.32 ms | 2.95 ms | — |
+| 10³ | `SVector{3, Float32}` | 804 µs | 151 µs | 43.0 µs | 44.3 µs | 37.8 µs | 288 µs |
+| 10⁴ | | 11.5 ms | 1.18 ms | 205 µs | 110 µs | 67.6 µs | 671 µs |
+| 10⁵ | | 138 ms | 18.7 ms | 2.04 ms | 814 µs | 1.04 ms | 3.46 ms |
+| 10³ | `SVector{3, Dual{4, Float64}}` | 5.64 ms | 644 µs | 405 µs | 88.8 µs | 155 µs | — |
+| 10⁴ | | 65.4 ms | 17.5 ms | 3.41 ms | 621 µs | 1.48 ms | — |
+| 10⁵ | | 666 ms | 180 ms | 26.2 ms | 5.66 ms | 10.6 ms | — |
 
 The one-pass kernel against FFTL, for 10⁵ fibers with N from 32, 64, 128 and 256: the same
 batches through FFTL as the other sizes go (a kernel that gathers the segments into one matrix
@@ -175,6 +178,7 @@ FFTL's DCTs alone, as if the values were already in their matrices:
 | `SVector{3, Float32}` | RTX A6000 | 786 µs | 1.98 ms | 461 µs |
 | | H100 | 512 µs | 747 µs | 221 µs |
 | | RTX PRO 6000 | 491 µs | 1.02 ms | 222 µs |
+| | Apple M3 Max | 1.43 ms | 2.99 ms | 1.12 ms |
 | `SVector{3, Dual{4, Float64}}` | RTX A6000 | 17.4 ms | 22.6 ms | 13.2 ms |
 | | H100 | 2.44 ms | 5.06 ms | 1.74 ms |
 | | RTX PRO 6000 | 5.96 ms | 9.06 ms | 4.89 ms |
@@ -193,6 +197,12 @@ FFTL's DCTs alone, as if the values were already in their matrices:
   it, 1.26 TB/s on the RTX PRO 6000).
 - In `Float64` and with Duals the RTX PRO 6000 is 1.3–2.9× slower than the H100, consistent
   with its low FP64 throughput.
+- On the Apple M3 Max, in `Float32`: at 10⁵ fibers its GPU is 2.7× faster than its 12
+  performance cores for powers of two and 1.4× for the other sizes (26× and 11× faster than
+  one core). At 10³ fibers the 12 cores are 2.9–3.6× faster: most of a GPU call's time is a
+  fixed cost (10× the fibers take 1.8–2.3× the time). At 10⁵ fibers its GPU is 1.8–2.9×
+  slower than the NVIDIA GPUs for powers of two and 1.7–4.3× for the other sizes; a plain copy
+  moves 326 GB/s on it.
 
 ## Tests
 
