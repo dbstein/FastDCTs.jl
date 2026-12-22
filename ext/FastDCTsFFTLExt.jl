@@ -16,7 +16,9 @@
 # the whole DCT in one kernel (Makhoul's permutation, a complex FFT of N/2 and the
 # post-processing), so that the class takes one pass through memory, as the one-pass kernel's
 # classes do. (On CUDA, FFTL compiles its kernels for arrays of other types than CuArray from
-# the branch array-hooks of github.com/dbstein/FFTL.jl on, which is not yet in a release.)
+# the branch array-hooks of github.com/dbstein/FFTL.jl on, which is not yet in a release; from
+# the branch item-bases on, its DCTs take a segment's start once per segment, see
+# FFTL.itembase below.)
 module FastDCTsFFTLExt
 
 using FastDCTs: FastDCTs, Segments, GPUBatchedDCTPlan, ValuesToCoefficients, CoefficientsToValues,
@@ -228,8 +230,9 @@ end
 # take one segment each (their lines divide M). The strided layout's time over the plain one's
 # for 10⁵ segments, N from 32 to 256 or from 48 to 224, on an RTX A6000: Float32 1.4 (M = 2),
 # 1.05–1.2 (M = 3), 0.9–1.0 (M = 4), 0.4 (M = 15); Float64 1.8–3.4 (M = 2 to 4) and 0.9–1.0
-# (M = 15), where the A6000's Float64 arithmetic is the limit. On an H100: Float32 1.0–1.15
-# (M = 3) and 0.4 (M = 15), Float64 0.9 (M = 3) and 0.4 (M = 15).
+# (M = 15), where the A6000's Float64 arithmetic is the limit. On an H100, with FFTL's item
+# hooks (FFTL.itembase, below), for 24000 segments of N = 96, forward and inverse: Float32 1.3
+# and 1.8 (M = 3), 0.36 and 0.37 (M = 15); Float64 0.9 and 1.4 (M = 3), 0.3 and 0.5 (M = 15).
 _strided(M) = M >= 4
 
 # A class's segment count, padded: FFTL compiles its kernels for each array size, and takes the
@@ -308,6 +311,47 @@ Base.getindex(::_SegmentArray{:write}, ::Integer) =
         @inbounds A.data[_float_index(A, s, r)] = _scaled(A, v, j)
     end
     return A
+end
+
+# FFTL's DCT kernels read and write a batch item from its base (FFTL.itembase, from the branch
+# item-bases of github.com/dbstein/FFTL.jl on), so that a segment's start is looked up once per
+# item and not for every element. An item is a segment (strided layout: its element r is float
+# r mod M of value ⌊r/M⌋) or a line (plain layout: line s·M + m, its element r is float m of
+# value r). The base is where the item's element 0 is in the source or destination, in floats
+# (0-based); -1 for the padding segments in the destination. Linear indexing stays for FFTL's
+# other kernels.
+@static if isdefined(FFTL, :itembase)
+    @inline function FFTL.itembase(A::_SegmentArray{W, T, N, M, ST}, o, len) where {W, T, N, M, ST}
+        J = typeof(A.E)
+        U = unsigned(J)
+        q = o % U
+        s = ST ? q : q ÷ U(M)
+        m = ST ? zero(J) : (q - s * U(M)) % J
+        W === :read || s < A.live % U || return -one(J)
+        return (@inbounds A.starts[s + one(U)]) * A.E + m
+    end
+
+    # value j of the item's element r, and where the element is past the base
+    @inline function _item_place(A::_SegmentArray{W, T, N, M, ST}, r) where {W, T, N, M, ST}
+        J = typeof(A.E)
+        U = unsigned(J)
+        j = ST ? r % U ÷ U(M) : r % U
+        return j, ST ? r % J : J(M) * (r % J)
+    end
+
+    @inline function FFTL.loaditem(A::_SegmentArray{:read, T}, b, r) where T
+        j, k = _item_place(A, r)
+        j < A.n % typeof(j) || return zero(T)
+        return _scaled(A, @inbounds(A.data[b + k + one(k)]), j)
+    end
+
+    @inline function FFTL.storeitem!(A::_SegmentArray{:write}, b, r, v)
+        j, k = _item_place(A, r)
+        if (j < A.n % typeof(j)) & (b >= zero(b))
+            @inbounds A.data[b + k + one(k)] = _scaled(A, v, j)
+        end
+        return nothing
+    end
 end
 
 # Class c's DCT, FFTL reading the source x and writing the destination y (both as floats, Ex
