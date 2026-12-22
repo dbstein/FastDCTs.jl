@@ -39,8 +39,10 @@ end
 # ext/FastDCTsFFTLExt.jl).
 _backend(::AbstractArray) = nothing
 
-# made in ext/FastDCTsFFTLExt.jl for KernelAbstractions GPU backends
-_gpu_batched_plan(backend, ::Type{K}, ::Type{T}, ::Val{M}, s::Segments, ordering::Symbol) where {K, T, M} =
+# made in ext/FastDCTsFFTLExt.jl for KernelAbstractions GPU backends. (onepass = false: every
+# size through FFTL, for comparisons, in benchmark/run.jl and the tests.)
+_gpu_batched_plan(backend, ::Type{K}, ::Type{T}, ::Val{M}, s::Segments, ordering::Symbol;
+                  onepass::Bool = true) where {K, T, M} =
     throw(ArgumentError("no batched transforms for the backend $backend: GPU backends need FFTL.jl " *
                         "and KernelAbstractions.jl (`using FFTL`, with the GPU's package); " *
                         "for the CPU, leave `backend` out"))

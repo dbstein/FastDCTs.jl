@@ -358,6 +358,11 @@ writes only the first N÷2+1 of its conjugate-symmetric sequence.
   `Dual{4, Float32}` 1.16–1.24×, 1.39–1.48×, 1.15–1.20×; `Dual{4, Float64}` 1.27–1.31× on the
   H100 (on the others, Float64 arithmetic is the limit). Stepping each index from one float
   to the next, instead of splitting it again, took as many instructions and more registers.
+- **Room left in the one-pass kernel.** For 10⁵ fibers (powers of two from 32 to 256) it is
+  1.3–2.5× faster than the same batches through FFTL (gather, FFTL's DCTs, scatter), but
+  FFTL's DCTs alone, on matrices already in their layout, are 1.1–2.3× faster than it (most in
+  Float32: 221 µs against 512 µs on an H100). It is bound by instruction issue: mostly the
+  layout's address arithmetic (the swizzle, Makhoul's order) and local-memory traffic.
 
 ## Implementation order
 

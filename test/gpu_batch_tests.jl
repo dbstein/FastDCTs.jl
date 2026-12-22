@@ -76,6 +76,22 @@ function test_gpu_batches(AT; floats = (Float64, Float32), thorough = true)
             @test relative_error(Array(Xd), mul!(copy(X), plan_ichebyshev_transform(V, s; ntasks = 1), Array(Cd))) < tol
         end
 
+        # Powers of two through FFTL as well (onepass = false: as benchmark/run.jl compares them)
+        @testset "powers of two through FFTL, $V" for V in (thorough ? (SVector{3, T},) : ())
+            s, Lx, Lc = random_segments([(4, 3), (16, 16), (64, 40), (16, 16)])
+            X, C = myrand(V, Lx), myrand(V, Lc)
+            M = sizeof(V) ÷ sizeof(T)
+            fftl(K) = FastDCTs._gpu_batched_plan(backend, K, T, Val(M), s, :increasing; onepass = false)
+            q = fftl(FastDCTs.ValuesToCoefficients)
+            @test q.exec.onepass_tiles == 0
+            Cd = AT(C)
+            mul!(Cd, q, AT(X))
+            @test relative_error(Array(Cd), mul!(copy(C), plan_chebyshev_transform(V, s; ntasks = 1), X)) < tol
+            Xd = AT(X)
+            mul!(Xd, fftl(FastDCTs.CoefficientsToValues), Cd)
+            @test relative_error(Array(Xd), mul!(copy(X), plan_ichebyshev_transform(V, s; ntasks = 1), Array(Cd))) < tol
+        end
+
         @testset "orthonormal DCTs, $V" for (V, EX, EC) in (thorough ? cases : T === first(floats) ? cases[1:1] : [])
             rx, rc = sizeof(V) ÷ sizeof(EX), sizeof(V) ÷ sizeof(EC)
             s, Lx, Lc = random_segments(square; rx, rc)

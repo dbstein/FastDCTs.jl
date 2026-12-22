@@ -103,8 +103,11 @@ reproduce, from the package directory:
 
 ```
 julia --project=benchmark -e 'using Pkg; Pkg.instantiate()'
-julia --project=benchmark -t <cores> benchmark/run.jl
+julia --project=benchmark -t <cores> benchmark/run.jl        # add `gpu` for the GPU only
 ```
+
+The benchmark environment takes FFTL from its main branch (commit 648bc38: 0.3.5 and fixes since)
+until its next release.
 
 **One vector, one thread.** FFTW's own DCT-II (`REDFT10`, also planned with `FFTW.MEASURE`)
 of the same `Float64` vector is shown for comparison; it is the bare transform, without the
@@ -113,44 +116,82 @@ floats: the value and 4 partials), and its time per transform is in parentheses.
 
 | N | FFTW's DCT-II, `Float64` | `Float64` | `SVector{3, Float64}`, 3 transforms | `SVector{3, Dual{4, Float64}}`, 15 transforms |
 |---:|---:|---:|---:|---:|
-| 16 | 139 ns | 73.8 ns | 130 ns (43.3 ns/transform) | 412 ns (27.4 ns/transform) |
-| 32 | 191 ns | 115 ns | 238 ns (79.3 ns/transform) | 943 ns (62.9 ns/transform) |
-| 64 | 284 ns | 176 ns | 443 ns (148 ns/transform) | 2.10 µs (140 ns/transform) |
-| 128 | 510 ns | 290 ns | 768 ns (256 ns/transform) | 3.83 µs (255 ns/transform) |
-| 256 | 944 ns | 512 ns | 1.50 µs (499 ns/transform) | 7.29 µs (486 ns/transform) |
-| 1024 | 4.22 µs | 2.24 µs | 6.37 µs (2.12 µs/transform) | 30.4 µs (2.02 µs/transform) |
+| 16 | 137 ns | 73.2 ns | 129 ns (43.0 ns/transform) | 414 ns (27.6 ns/transform) |
+| 32 | 192 ns | 113 ns | 237 ns (79.1 ns/transform) | 948 ns (63.2 ns/transform) |
+| 64 | 283 ns | 180 ns | 458 ns (153 ns/transform) | 1.92 µs (128 ns/transform) |
+| 128 | 511 ns | 287 ns | 766 ns (255 ns/transform) | 3.88 µs (259 ns/transform) |
+| 256 | 1.00 µs | 503 ns | 1.53 µs (511 ns/transform) | 7.38 µs (492 ns/transform) |
+| 1024 | 4.44 µs | 2.25 µs | 6.43 µs (2.14 µs/transform) | 30.0 µs (2.00 µs/transform) |
 
-- The Chebyshev transform of a `Float64` vector takes 50–60% of the time of FFTW's DCT-II.
+- The Chebyshev transform of a `Float64` vector takes 50–65% of the time of FFTW's DCT-II.
 - Per transform, values of several floats are as fast as `Float64` or faster at every N: the
   fixed cost of a call is shared by more transforms.
 
-**Batches.** Fibers with N drawn from 32, 64, 128 and 256 (120 on average): the values of all
-fibers in one `Vector{SVector{3, T}}` and their coefficients in one flat `Vector{T}`, fiber
-after fiber. CPU times are on 1 and on 16 cores of the workstation. GPU times include waiting
-for the result, but not the first call's compilation (see [On GPUs](#on-gpus)); the H100 and
-RTX PRO 6000 Blackwell were measured on other machines, with the same GPU code.
+**Batches.** The values of all fibers in one `Vector{SVector{3, T}}` and their coefficients in
+one flat `Vector{T}`, fiber after fiber, with N drawn from powers of two, which GPUs transform
+in one kernel, or from other sizes, which they transform through FFTL. CPU times are on 1 and
+on 16 cores of the workstation. GPU times include waiting for the result, but not the first
+call's compilation (see [On GPUs](#on-gpus)); the H100 and RTX PRO 6000 Blackwell were
+measured on other machines, with the same code.
+
+N from 32, 64, 128 and 256 (120 on average):
 
 | fibers | values | CPU, 1 thread | CPU, 16 threads | RTX A6000 | H100 | RTX PRO 6000 Blackwell |
 |---:|:---|---:|---:|---:|---:|---:|
-| 10³ | `SVector{3, Float64}` | 847 µs | 174 µs | 96.5 µs | 41.5 µs | 61.3 µs |
-| 10⁴ | | 12.8 ms | 2.12 ms | 593 µs | 119 µs | 201 µs |
-| 10⁵ | | 142 ms | 31.9 ms | 6.94 ms | 1.07 ms | 2.79 ms |
-| 10³ | `SVector{3, Float32}` | 702 µs | 137 µs | 36.3 µs | 35.0 µs | 34.8 µs |
-| 10⁴ | | 8.68 ms | 999 µs | 205 µs | 86.8 µs | 66.4 µs |
-| 10⁵ | | 120 ms | 16.4 ms | 2.81 ms | 705 µs | 1.13 ms |
-| 10³ | `SVector{3, Dual{4, Float64}}` | 4.87 ms | 620 µs | 276 µs | 68.2 µs | 102 µs |
-| 10⁴ | | 58.9 ms | 15.1 ms | 2.36 ms | 482 µs | 1.09 ms |
-| 10⁵ | | 599 ms | 164 ms | 19.9 ms | 4.42 ms | 8.60 ms |
+| 10³ | `SVector{3, Float64}` | 848 µs | 168 µs | 52.7 µs | 20.3 µs | 28.3 µs |
+| 10⁴ | | 12.8 ms | 2.12 ms | 395 µs | 82.6 µs | 155 µs |
+| 10⁵ | | 144 ms | 30.4 ms | 4.28 ms | 701 µs | 1.51 ms |
+| 10³ | `SVector{3, Float32}` | 724 µs | 137 µs | 16.9 µs | 19.3 µs | 16.9 µs |
+| 10⁴ | | 9.75 ms | 1.00 ms | 76.6 µs | 61.2 µs | 38.6 µs |
+| 10⁵ | | 121 ms | 16.3 ms | 786 µs | 511 µs | 482 µs |
+| 10³ | `SVector{3, Dual{4, Float64}}` | 5.83 ms | 550 µs | 217 µs | 41.7 µs | 85.9 µs |
+| 10⁴ | | 58.3 ms | 15.4 ms | 1.90 ms | 265 µs | 766 µs |
+| 10⁵ | | 604 ms | 167 ms | 17.4 ms | 2.42 ms | 5.99 ms |
 
-- On 16 cores (two sockets) the workstation is 3.7–8.7× faster than on one, least for the
-  largest batches. On a single-socket Xeon 6960P, the previous version was 4.5–14× faster on
-  18 cores than on one, most for the largest batches.
-- The RTX A6000 is 2–8× faster than the 16 cores, the H100 4–37×.
-- In `Float32` the RTX PRO 6000 ties the H100 at 10³ fibers and is 1.3× faster at 10⁴, where
-  its 128 MB L2 cache holds the whole batch. At 10⁵ it is 1.6× slower: it has less memory
-  bandwidth (a plain copy moves 1.2–1.3 TB/s on it, 2.1 TB/s on the H100), and FFTL's DCTs,
-  which are not tuned for it, take twice as long there as cuFFT's FFTs of the same data.
-- In `Float64` and with Duals the RTX PRO 6000 is 1.5–2.6× slower than the H100, consistent
+N from 48, 96, 160 and 224 (132 on average):
+
+| fibers | values | CPU, 1 thread | CPU, 16 threads | RTX A6000 | H100 | RTX PRO 6000 Blackwell |
+|---:|:---|---:|---:|---:|---:|---:|
+| 10³ | `SVector{3, Float64}` | 933 µs | 175 µs | 105 µs | 50.6 µs | 63.6 µs |
+| 10⁴ | | 15.1 ms | 2.45 ms | 966 µs | 194 µs | 459 µs |
+| 10⁵ | | 165 ms | 32.8 ms | 7.36 ms | 1.32 ms | 2.95 ms |
+| 10³ | `SVector{3, Float32}` | 804 µs | 151 µs | 43.0 µs | 44.3 µs | 37.8 µs |
+| 10⁴ | | 11.5 ms | 1.18 ms | 205 µs | 110 µs | 67.6 µs |
+| 10⁵ | | 138 ms | 18.7 ms | 2.04 ms | 814 µs | 1.04 ms |
+| 10³ | `SVector{3, Dual{4, Float64}}` | 5.64 ms | 644 µs | 405 µs | 88.8 µs | 155 µs |
+| 10⁴ | | 65.4 ms | 17.5 ms | 3.41 ms | 621 µs | 1.48 ms |
+| 10⁵ | | 666 ms | 180 ms | 26.2 ms | 5.66 ms | 10.6 ms |
+
+The one-pass kernel against FFTL, for 10⁵ fibers with N from 32, 64, 128 and 256: the same
+batches through FFTL as the other sizes go (a kernel that gathers the segments into one matrix
+per size, FFTL's real DCTs of the matrices, and a kernel that scatters the results), and
+FFTL's DCTs alone, as if the values were already in their matrices:
+
+| values | GPU | one pass | through FFTL | FFTL's DCTs alone |
+|:---|:---|---:|---:|---:|
+| `SVector{3, Float64}` | RTX A6000 | 4.29 ms | 6.26 ms | 3.58 ms |
+| | H100 | 703 µs | 1.20 ms | 399 µs |
+| | RTX PRO 6000 | 1.63 ms | 2.52 ms | 1.44 ms |
+| `SVector{3, Float32}` | RTX A6000 | 786 µs | 1.98 ms | 461 µs |
+| | H100 | 512 µs | 747 µs | 221 µs |
+| | RTX PRO 6000 | 491 µs | 1.02 ms | 222 µs |
+| `SVector{3, Dual{4, Float64}}` | RTX A6000 | 17.4 ms | 22.6 ms | 13.2 ms |
+| | H100 | 2.44 ms | 5.06 ms | 1.74 ms |
+| | RTX PRO 6000 | 5.96 ms | 9.06 ms | 4.89 ms |
+
+- On 16 cores (two sockets) the workstation is 3.6–11× faster than on one. On a single-socket
+  Xeon 6960P, an earlier version was 4.5–14× faster on 18 cores than on one, most for the
+  largest batches.
+- For powers of two, the RTX A6000 is 3–21× faster than the 16 cores and the H100 7–69×; for
+  the other sizes, 2–9× and 3–32×.
+- The one-pass kernel is 1.3–2.5× faster than the same batches through FFTL. FFTL's DCTs
+  alone are faster still, by 1.1–2.3×: the one-pass kernel moves the data once, but spends
+  more time on index arithmetic and in local memory, so there is room left.
+- In `Float32` the RTX PRO 6000 is as fast as the H100 or faster for powers of two (1.6× at
+  10⁴ fibers, where its 128 MB L2 cache holds the whole batch). For the other sizes the H100
+  is 1.3× faster at 10⁵ fibers; it has more memory bandwidth (a plain copy moves 1.78 TB/s on
+  it, 1.26 TB/s on the RTX PRO 6000).
+- In `Float64` and with Duals the RTX PRO 6000 is 1.3–2.9× slower than the H100, consistent
   with its low FP64 throughput.
 
 ## Tests

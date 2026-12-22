@@ -117,7 +117,7 @@ FastDCTs._gpu_batched_plan(::KA.CPU, ::Type{K}, ::Type{T}, ::Val{M}, s::Segments
     throw(ArgumentError("batched transforms on the CPU use FFTW: leave `backend` out"))
 
 function FastDCTs._gpu_batched_plan(backend::KA.Backend, ::Type{K}, ::Type{T}, ::Val{M}, s::Segments,
-                                    ordering::Symbol) where {K, T, M}
+                                    ordering::Symbol; onepass::Bool = true) where {K, T, M}
     forward = K <: ForwardKind
     TS, TJ = _tile_shape(M)
     M * TS * TJ * sizeof(T) <= LOCAL_BYTES ||
@@ -125,8 +125,8 @@ function FastDCTs._gpu_batched_plan(backend::KA.Backend, ::Type{K}, ::Type{T}, :
     in_starts = forward ? s.value_starts : s.coefficient_starts
     out_starts = forward ? s.coefficient_starts : s.value_starts
     sizes = sort!(unique!(collect(zip(s.N, s.n))))
-    onepass = [_onepass(N, M, T) for (N, _) in sizes]
-    Nmax = maximum((N for ((N, _), o) in zip(sizes, onepass) if o); init = 1)
+    in_one_pass = [onepass && _onepass(N, M, T) for (N, _) in sizes]
+    Nmax = maximum((N for ((N, _), o) in zip(sizes, in_one_pass) if o); init = 1)
     CAP = max(fld(ONEPASS_BYTES, sizeof(T)), M * Nmax)
     class_of = Dict(size => c for (c, size) in enumerate(sizes))
     members = [Int[] for _ in sizes]
@@ -140,7 +140,7 @@ function FastDCTs._gpu_batched_plan(backend::KA.Backend, ::Type{K}, ::Type{T}, :
     gather_end = scatter_end = onepass_end = base = first = 0
     for (c, (N, n)) in enumerate(sizes)
         S = length(members[c])
-        if onepass[c]
+        if in_one_pass[c]
             onepass_end += cld(S, fld(CAP, M * N))
         else
             gather_end += cld(S, TS) * cld(N, TJ)
@@ -151,7 +151,7 @@ function FastDCTs._gpu_batched_plan(backend::KA.Backend, ::Type{K}, ::Type{T}, :
             table[:, first + i] .= (in_starts[f] - 1, out_starts[f] - 1)
         end
         scales[:, c] .= _scales(K, N)
-        onepass[c] || (base += M * S * N)
+        in_one_pass[c] || (base += M * S * N)
         first += S
     end
     # 32-bit indices when every index into the arrays fits (faster on GPUs)
@@ -162,7 +162,7 @@ function FastDCTs._gpu_batched_plan(backend::KA.Backend, ::Type{K}, ::Type{T}, :
     output = KA.zeros(backend, T, base)
     matrix(buffer, c) = (S = classes[COUNT, c]; N = classes[SIZE_N, c]; b = classes[BASE, c];
                          reshape(view(buffer, b+1:b+M*S*N), N, M * S))
-    fftl = findall(!, onepass)
+    fftl = findall(!, in_one_pass)
     inputs = [matrix(input, c) for c in fftl]
     outputs = [matrix(output, c) for c in fftl]
     ffts = [FFTL.plan_ka_r2r(backend, T, size(X), (_fftl_kind(K),); region = 1:1) for X in inputs]
