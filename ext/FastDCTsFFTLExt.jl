@@ -17,8 +17,8 @@
 # post-processing), so that the class takes one pass through memory, as the one-pass kernel's
 # classes do. (On CUDA, FFTL compiles its kernels for arrays of other types than CuArray from
 # the branch array-hooks of github.com/dbstein/FFTL.jl on, which is not yet in a release; from
-# the branch item-bases on, its DCTs take a segment's start once per segment, see
-# FFTL.itembase below.)
+# its commit 1e4f9cf on, its DCTs take a segment's start once per segment, see FFTL.itembase
+# below.)
 module FastDCTsFFTLExt
 
 using FastDCTs: FastDCTs, Segments, GPUBatchedDCTPlan, ValuesToCoefficients, CoefficientsToValues,
@@ -75,7 +75,7 @@ struct FFTLClass{I, T, P}
     fft::P
 end
 
-struct Execution{I, R, W, C, F}
+struct Execution{I, R, W, C, F, S}
     classes::I            # device, 5 × classes: the rows above
     members::I            # device, 2 × segments, by class: where their inputs and outputs start
                           # (0-based elements of the source and destination)
@@ -84,6 +84,7 @@ struct Execution{I, R, W, C, F}
     twiddles::W           # device: e^{-iπj/2Nmax}, j < 2Nmax, Nmax the largest one-pass N
     onepass_tile::C       # Val(CAP)
     fftl::Vector{F}       # the classes that go through FFTL
+    streams::S            # their streams, or nothing (FastDCTs._class_streams)
 end
 
 # The scales of coefficient 0 and of the others, between the coefficients and FFTL's DCTs:
@@ -150,7 +151,7 @@ function FastDCTs._gpu_batched_plan(backend::KA.Backend, ::Type{K}, ::Type{T}, :
     twiddles = [Complex{T}(cispi(-j / (2Nmax))) for j in 0:2Nmax-1]
     exec = Execution(_to_device(backend, I.(classes)), _to_device(backend, I.(table)),
                      _to_device(backend, scales), onepass_end, _to_device(backend, twiddles), Val(CAP),
-                     fftl_classes)
+                     fftl_classes, FastDCTs._class_streams(backend, length(fftl_classes), onepass_end > 0))
     output_order = sortperm(out_starts)
     return GPUBatchedDCTPlan{K, T, M, typeof(backend), typeof(exec)}(
         s, output_order, _extents(K, Val(M), s, output_order), ordering, backend, exec)
@@ -186,15 +187,16 @@ function LinearAlgebra.mul!(Y::AbstractVector, p::GPUBatchedDCTPlan{K, T, M}, X:
     e = p.exec
     I = eltype(e.classes)
     flip = K <: ChebyshevKind && p.ordering === :increasing
-    if e.onepass_tiles > 0
-        _onepass!(p.backend, GROUP)(reinterpret(T, Y), reinterpret(T, X), e.classes, e.members, e.scales,
-                                    e.twiddles, Val(M), e.onepass_tile, Val(K <: ForwardKind), flip,
-                                    I(M ÷ rx), I(M ÷ ry); ndrange = GROUP * e.onepass_tiles)
+    y, x = reinterpret(T, Y), reinterpret(T, X)
+    fftl(i) = (c = e.fftl[i]; _fftl!(y, x, c, K, Val(M), Val(c.N), Val(_strided(M)), flip, M ÷ rx, M ÷ ry))
+    function onepass()
+        e.onepass_tiles > 0 || return nothing
+        _onepass!(p.backend, GROUP)(y, x, e.classes, e.members, e.scales, e.twiddles, Val(M),
+                                    e.onepass_tile, Val(K <: ForwardKind), flip, I(M ÷ rx), I(M ÷ ry);
+                                    ndrange = GROUP * e.onepass_tiles)
+        return nothing
     end
-    for c in e.fftl
-        _fftl!(reinterpret(T, Y), reinterpret(T, X), c, K, Val(M), Val(c.N), Val(_strided(M)), flip,
-               M ÷ rx, M ÷ ry)
-    end
+    FastDCTs._run_classes(fftl, onepass, e.streams, length(e.fftl))
     return Y
 end
 
@@ -313,8 +315,8 @@ Base.getindex(::_SegmentArray{:write}, ::Integer) =
     return A
 end
 
-# FFTL's DCT kernels read and write a batch item from its base (FFTL.itembase, from the branch
-# item-bases of github.com/dbstein/FFTL.jl on), so that a segment's start is looked up once per
+# FFTL's DCT kernels read and write a batch item from its base (FFTL.itembase, from commit
+# 1e4f9cf of the branch array-hooks of github.com/dbstein/FFTL.jl on), so that a segment's start is looked up once per
 # item and not for every element. An item is a segment (strided layout: its element r is float
 # r mod M of value ⌊r/M⌋) or a line (plain layout: line s·M + m, its element r is float m of
 # value r). The base is where the item's element 0 is in the source or destination, in floats

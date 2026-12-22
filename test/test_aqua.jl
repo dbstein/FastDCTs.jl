@@ -3,12 +3,12 @@
 # left running after loading). Aqua looks only at the package's own module, so the extensions
 # loaded here get the checks that apply to them: no ambiguities, no piracy beyond extending
 # FastDCTs's own functions and types, no unbound type parameters. JLD2's is always loaded in
-# the tests; FFTL's with "gpu".
+# the tests; FFTL's with "gpu"; CUDA's where CUDA.jl is loaded.
 
 @testset "Aqua" begin
     Aqua.test_all(FastDCTs; undocumented_names = true)
 
-    extensions = filter(!isnothing, [Base.get_extension(FastDCTs, e) for e in (:FastDCTsJLD2Ext, :FastDCTsFFTLExt)])
+    extensions = filter(!isnothing, [Base.get_extension(FastDCTs, e) for e in (:FastDCTsJLD2Ext, :FastDCTsFFTLExt, :FastDCTsCUDAExt)])
     owned = Any[]
     for name in names(FastDCTs; all = true)
         isdefined(FastDCTs, name) || continue

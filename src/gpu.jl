@@ -17,6 +17,9 @@ and likewise `plan_ichebyshev_transform`, `plan_dct2` and `plan_dct3`. Needs FFT
 Apply it with `mul!(Y, p, X)`, as a `BatchedDCTPlan`, where `X` and `Y` are GPU vectors on the
 plan's backend (or contiguous views of them). Differences from the CPU:
 - The call returns once the work is queued, on the task's stream, like other GPU operations.
+  On CUDA GPUs, sizes that go through FFTL (below) run on streams of the plan's own, side by
+  side, after the work queued before the call on the task's stream and before the work queued
+  after it.
 - FFTL's plans for some sizes hold scratch memory on the device, so a plan must not run on
   two streams at once (from two tasks, for example). Make one plan per stream.
 - Sizes N that are powers of two, from 4 up, are transformed in one kernel, in the GPU's
@@ -49,6 +52,20 @@ _gpu_batched_plan(backend, ::Type{K}, ::Type{T}, ::Val{M}, s::Segments, ordering
     throw(ArgumentError("no batched transforms for the backend $backend: GPU backends need FFTL.jl " *
                         "and KernelAbstractions.jl (`using FFTL`, with the GPU's package); " *
                         "for the CPU, leave `backend` out"))
+
+# Running a GPU plan's work: the classes through FFTL (f(i) queues class i) and the one-pass
+# kernel (g()). By default all on the task's stream, one after another; with CUDA
+# (ext/FastDCTsCUDAExt.jl) each FFTL class on a stream of the plan's own, so that the small
+# kernels of small batches run side by side. `_class_streams` makes the plan's streams for n
+# classes, when there is more than one kernel to run (`more`).
+_class_streams(backend, n::Int, more::Bool) = nothing
+function _run_classes(f, g, ::Nothing, n::Int)
+    g()
+    for i in 1:n
+        f(i)
+    end
+    return nothing
+end
 
 Base.inv(p::GPUBatchedDCTPlan{K, T, M}) where {K, T, M} =
     _gpu_batched_plan(p.backend, _inverse_kind(K), T, Val(M), p.segments, p.ordering)

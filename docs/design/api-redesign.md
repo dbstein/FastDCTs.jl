@@ -393,12 +393,37 @@ writes only the first N÷2+1 of its conjugate-symmetric sequence.
     array size and takes a workgroup's lines as a divisor of their number. Float64 on the A6000,
     plain layout: 4.24 → 3.01 ms (powers of two), 5.22 → 4.23 ms (other sizes); elsewhere within
     ±5%.
-  - still up to 1.7× slower than FFTL's DCTs of plain arrays of the same sizes (Float32 on the
-    H100: 391 against 228 µs; 1.0–1.3× on the A6000 and the RTX PRO 6000). In the plain layout
-    neighbouring threads read floats M apart; in the strided layout FFTL's workgroups take one
-    segment each, only M lines. FFTL changes that would help: strided workgroups over several
-    segments; the fast parameter-block launch for other argument types; compiling each pass
-    once (it compiles for CuArrays at plan time, then again for our arrays).
+  - up to 1.7× slower than FFTL's DCTs of plain arrays of the same sizes (Float32 on the
+    H100: 391 against 228 µs; 1.0–1.3× on the A6000 and the RTX PRO 6000). Profiling on the H100
+    (one class, N = 96, 24 000 segments) put it on looking up a segment's start for every
+    element, which each load had to wait for, not on the layout or on workgroup size (grouping
+    several segments per workgroup gained nothing in Float32). Our fork's branch now lets FFTL
+    ask an array for a batch item's start once (`FFTL.itembase`, `loaditem`, `storeitem!`,
+    commit 1e4f9cf), serves every number of batch items with one compiled kernel (0ee2790), and
+    launches other argument types through a prebuilt parameter block (eb517a1).
+  - the classes side by side (CUDA, ext/FastDCTsCUDAExt.jl): with few segments each class is a
+    few small kernels, and one after another they left the GPU idle. Each FFTL class now runs on
+    a stream of the plan's own, waiting for the task stream's earlier work, and the task's stream
+    waits for them. FFTL needs no change: it launches on the task-local stream of the moment.
+    On the A6000, synchronized, `SVector{3, T}` with sizes 48–224 (and the same with powers of
+    two 32–256 added, which go through the one-pass kernel alongside): 10² fibers 1.1–1.2×
+    (Float32), 1.6–2.1× (Float64), 1.5–1.9× (`Dual{4, Float64}`); 10³ 1.1–1.3×, 1.4–1.6×,
+    1.2×; 10⁴ 1.25–1.4×, 1.15–1.2×, 1.03–1.06×; 10⁵ 1.0–1.07×. Never slower; results bitwise
+    the same. The H100 and the RTX PRO 6000 gain alike: over all three GPUs, 1.1–2.1× at 10²
+    fibers, 1.1–1.65× at 10³, 1.0–1.6× at 10⁴, 1.0–1.17× at 10⁵. Queueing a call costs the CPU
+    about 2 µs more per class (A6000, 4 sizes: 12 → 19 µs; 8 sizes: 16 → 24 µs), but calls
+    queued back to back still finish 1.2–1.3× (`Float32`) and 1.15–2.5× (`Float64`) sooner, for
+    10² to 10⁴ fibers.
+  - powers of two again, after the item hooks and the streams: FFTL in place against the
+    one-pass kernel (time through FFTL / one pass; synchronized; sizes 32–256; forward and
+    inverse). Neither wins everywhere:
+    - 10² fibers: 1.1–2.2 on all three GPUs, for every value type (the one pass faster).
+    - 10³: 1.7–2.0 in `Float32`; in `Float64` 1.8–2.0 on the H100, 1.3–1.5 on the RTX PRO
+      6000, even on the A6000; with Duals 0.7–1.0 (FFTL faster), except `Dual{4, Float32}`
+      on the RTX PRO 6000 (1.4).
+    - 10⁴–10⁵: `Float32` 0.92–1.5; `Float64` 1.3–1.6 on the H100, 0.6–0.9 on the A6000 and
+      the RTX PRO 6000 (FFTL's inverses fastest); Duals 0.41–0.95, most on the H100 with
+      `Dual{4, Float32}` at 10⁵ fibers (2.29 ms one pass, 0.94 ms through FFTL).
 
 ## Implementation order
 

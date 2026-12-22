@@ -10,4 +10,4 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [sources]
 FastDCTs = {path = "../.."}
-FFTL = {url = "https://github.com/dbstein/FFTL.jl", rev = "77f0dc1b3bd8aa521eb6fbba6619ecb6807baac4"}
+FFTL = {url = "https://github.com/dbstein/FFTL.jl", rev = "1e4f9cfc84518a584500df7831bbfe5c70620ed4"}
