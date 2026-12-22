@@ -10,3 +10,4 @@ Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [sources]
 FastDCTs = {path = "../.."}
+FFTL = {url = "https://github.com/JuliaMath/FFTL.jl", rev = "648bc384c8e35e0337cea46b0c88b2a2ef7e2039"}

@@ -223,11 +223,11 @@ end
 
 # The class of tile g (0-based), by the row `which` of tile ends, and g's index in its class.
 @inline function _class_of(classes, which::Int, g)
-    c = 1
+    c = one(g)
     @inbounds while classes[which, c] <= g
-        c += 1
+        c += one(g)
     end
-    @inbounds start = c == 1 ? zero(g) : classes[which, c - 1]
+    @inbounds start = c == one(g) ? zero(g) : classes[which, c - one(g)]
     return c, g - start
 end
 
@@ -422,20 +422,21 @@ end
 # The scale of coefficient k: sc0 for k = 0, sc1 for the others, negated for odd k if flip.
 @inline _coefficient_scale(sc0, sc1, k, flip::Bool) = k == 0 ? sc0 : ifelse(flip & isodd(k), -sc1, sc1)
 
-# e^{-2πi num/2^lg}, from the table e^{-iπj/2Nmax}, j < 2Nmax (2^lg ≤ 4Nmax)
-@inline _twiddle(table, num, lg) =
-    @inbounds table[num * ((typeof(num)(2) * (length(table) % typeof(num))) >> lg) + one(num)]
+# Index arithmetic: shifts and masks for N (a power of two), multiplies (and multiplies-high,
+# for ÷ M) by the constant M, no divisions. Shift amounts are masked to below the bit width:
+# Julia defines x >> n and x << n for every n, and GPUs execute the selects for n < 0 and
+# n ≥ the bit width, which the compiler drops for a masked amount.
+@inline _shr(x, n) = x >> ((n % UInt32) & UInt32(8sizeof(x) - 1))
+@inline _shl(x, n) = x << ((n % UInt32) & UInt32(8sizeof(x) - 1))
 
-# The lowest lg bits of i, reversed (i < 2^lg ≤ 2^31)
-@inline function _bitreverse(i, lg)
-    u = i % UInt32
-    u = ((u >> 1) & 0x55555555) | ((u & 0x55555555) << 1)
-    u = ((u >> 2) & 0x33333333) | ((u & 0x33333333) << 2)
-    u = ((u >> 4) & 0x0f0f0f0f) | ((u & 0x0f0f0f0f) << 4)
-    u = ((u >> 8) & 0x00ff00ff) | ((u & 0x00ff00ff) << 8)
-    u = (u >> 16) | (u << 16)
-    return (u >> (32 - lg)) % typeof(i)
-end
+# The lowest lg bits of i, reversed (1 ≤ lg ≤ 32): one instruction on GPUs. (LLVM's intrinsic:
+# Base.bitreverse is written out in shifts and masks, which compile to about 15 instructions.)
+@inline _bitreverse32(u::UInt32) = ccall("llvm.bitreverse.i32", llvmcall, UInt32, (UInt32,), u)
+@inline _bitreverse(i, lg) = _shr(_bitreverse32(i % UInt32), UInt32(32) - (lg % UInt32)) % typeof(i)
+
+# e^{-2πi num/2^lg} from the table e^{-iπj/2Nmax}, j < 2Nmax, with stride = 4Nmax >> lg
+# (2^lg ≤ 4Nmax)
+@inline _twiddle(table, num, stride) = @inbounds table[num * stride + one(num)]
 
 # (r + i·i) w, as a pair of floats
 @inline _cmul(r, i, w) = (r * real(w) - i * imag(w), r * imag(w) + i * real(w))
@@ -443,26 +444,41 @@ end
 # Makhoul's order: where value j of a line goes among v (and where it comes back from)
 @inline _makhoul(j, N) = iseven(j) ? j >> 1 : N - one(N) - (j >> 1)
 
-# The one-pass tile of workgroup `group` (0-based): its class's N, n and log₂N and scales, the
-# index of its first segment in `members` (1-based), its number of segments, and where the two
-# planes start in local memory (1-based).
-@inline function _onepass_tile(classes, scales, group, ::Val{M}, ::Val{CAP}, ::Val{B}) where {M, CAP, B}
+# The one-pass tile of workgroup `group` (0-based): its class's N, n, log₂N and scales; its
+# first segment (0-based, in the class's order in `members`), its number of segments ns and of
+# lines ns·M; tw = 4Nmax, for the twiddles' strides; and where the two planes start in local
+# memory (1-based).
+@inline function _onepass_tile(classes, scales, twiddles, group, ::Val{M}, ::Val{CAP}, ::Val{B}) where {M, CAP, B}
     I = eltype(classes)
     c, t = _class_of(classes, ONEPASS_END, group)
     @inbounds N, n, S = classes[SIZE_N, c], classes[SIZE_n, c], classes[COUNT, c]
-    G = I(CAP) ÷ (I(M) * N)
+    lgN = trailing_zeros(N) % I
+    G = _shr(I(CAP ÷ M), lgN)                     # ⌊CAP/(M·N)⌋ segments per tile
     s0 = t * G
-    @inbounds return (; N, n, lgN = trailing_zeros(N) % I, first = classes[FIRST, c] + s0 + one(I),
-                        ns = min(G, S - s0), sc0 = scales[1, c], sc1 = scales[2, c],
-                        re = one(I), im = I(_plane_offset(CAP, B)) + one(I))
+    ns = min(G, S - s0)
+    @inbounds return (; N, n, lgN, first = classes[FIRST, c] + s0, ns, lines = ns * I(M),
+                        tw = I(2) * (length(twiddles) % I),
+                        sc0 = scales[1, c], sc1 = scales[2, c],
+                        re = 1, im = _plane_offset(CAP, B) + 1)
+end
+
+# Float f of a tile is float m of value j of the tile's segment sl, f = (sl·N + j)·M + m. (A
+# work-item works out each of its floats f = item, item + GROUP, … from f, rather than
+# stepping from one to the next: in registers, a chain of steps takes more of them, and the
+# compiler can recompute f where it needs it.)
+@inline function _split(f, tl, ::Val{M}) where M
+    I = typeof(f)
+    r = ((f % UInt32) ÷ UInt32(M)) % I            # unsigned: a multiply-high and a shift
+    return _shr(r, tl.lgN), r & (tl.N - one(I)), f - r * I(M)
 end
 
 # One pass, 1: the tile's segments from the source, M·N (forward) or M·n (inverse) contiguous
 # floats each, into local memory: forward kinds in Makhoul's order, as complex numbers in
 # bit-reversed order; inverse kinds as real coefficients, scaled, and zeros past the n
 # coefficients. An item loads in chunks of at most LOAD_CHUNK floats, all of a chunk's loads
-# before its stores (the more registers a chunk takes, the fewer workgroups fit for wide values).
-@inline function _onepass_load!(buf, x, members, tl, E, item, ::Val{M}, ::Val{CAP}, ::Val{forward},
+# before its stores (the more registers a chunk takes, the fewer workgroups fit for wide
+# values).
+@inline function _onepass_load!(buf, x, members, tl, E, item, m::Val{M}, ::Val{CAP}, ::Val{forward},
                                 flip::Bool, bb::Val) where {M, CAP, forward}
     (; N, n, lgN, first, ns, sc0, sc1, re, im) = tl
     I = typeof(N)
@@ -473,25 +489,25 @@ end
     W = cld(K, C)                         # floats per chunk
     ntuple(@inline(c -> begin
         v = ntuple(@inline(k -> begin
-            f = item + I(((c - 1) * W + k - 1) * GROUP)
-            sl = (f >> lgN) ÷ I(M)
-            q = f - sl * I(M) * N
-            @inbounds sl < ns && q < I(M) * nr ? x[members[1, first + sl] * E + q + one(I)] : zero(eltype(buf))
+            sl, j, mm = _split(item + I(((c - 1) * W + k - 1) * GROUP), tl, m)
+            @inbounds sl < ns && j < nr ?
+                x[members[I(2) * (first + sl) + one(I)] * E + j * I(M) + mm + one(I)] : zero(eltype(buf))
         end), Val(W))
         ntuple(@inline(k -> begin
-            f = item + I(((c - 1) * W + k - 1) * GROUP)
-            sl = (f >> lgN) ÷ I(M)
+            # (where the float goes worked out whether or not it is the tile's, and only the
+            # store skipped: a predicated store rather than a branch)
+            sl, j, mm = _split(item + I(((c - 1) * W + k - 1) * GROUP), tl, m)
+            line = _shl(sl * I(M) + mm, lgN - one(I))            # l·L, for line l = sl·M + m
+            if forward
+                p = _makhoul(j, N)
+                a = ifelse(isodd(p), I(im), I(re)) + _swizzle(line | _bitreverse(p >> 1, lgN - one(I)), bb)
+                value = v[k]
+            else
+                a = ifelse(j >= L, I(im), I(re)) + _swizzle(line | (j & (L - one(I))), bb)
+                value = v[k] * _coefficient_scale(sc0, sc1, j, flip)
+            end
             if sl < ns
-                j, m = divrem(f - sl * I(M) * N, I(M))
-                l = sl * I(M) + m
-                if forward
-                    p = _makhoul(j, N)
-                    a = _swizzle(l * L + _bitreverse(p >> 1, lgN - one(I)), bb)
-                    @inbounds buf[ifelse(isodd(p), im, re) + a] = v[k]
-                else
-                    a = _swizzle(l * L + (j & (L - one(I))), bb)
-                    @inbounds buf[ifelse(j >= L, im, re) + a] = v[k] * _coefficient_scale(sc0, sc1, j, flip)
-                end
+                @inbounds buf[Int(a)] = value
             end
             nothing
         end), Val(W))
@@ -506,39 +522,45 @@ end
 # coefficients, Y_k, Y_{N-k}, Y_{L-k} and Y_{L+k} (Y_0, Y_L, Y_{L/2} and Y_{3L/2} for kk = 0), and
 # these need Z_k and Z_{L-k}, and only them (and the other way round for X and Z).
 
+# Pair u = l·L/2 + kk of a tile: kk, the other point pb = L - kk (L/2 for kk = 0), and l·L
+@inline function _pair(u, N)
+    I = typeof(u)
+    L = N >> 1
+    kk = u & ((L >> 1) - one(I))
+    return kk, ifelse(kk == zero(I), L >> 1, L - kk), (u ⊻ kk) << 1
+end
+
 # One pass, inverse kinds: conj(Z_k) as a pair of floats, from X_k, X_{N-k}, X_{L-k} and X_{L+k}
-@inline function _dct3_point(a0, b0, c0, d0, k, lgN, twiddles)
+# (sN and sQ: the strides of e^{-2πik/N} and e^{-iπk/2N})
+@inline function _dct3_point(a0, b0, c0, d0, k, sN, sQ, twiddles)
     s = inv(sqrt(typeof(a0)(2)))
-    w = conj(_twiddle(twiddles, k, lgN + typeof(lgN)(2)))     # e^{iπk/2N}
+    w = conj(_twiddle(twiddles, k, sQ))                       # e^{iπk/2N}
     Ur, Ui = _cmul(a0, -b0, w)                                 # U_k
     Br, Bi = _cmul(c0, d0, w)
     Br, Bi = (Br + Bi) * s, (Bi - Br) * s                      # e^{-iπ/4} e^{iπk/2N} (c + id) = U_{k+L}
-    Or, Oi = _cmul(Ur - Br, Ui - Bi, conj(_twiddle(twiddles, k, lgN)))   # × e^{2πik/N}
+    Or, Oi = _cmul(Ur - Br, Ui - Bi, conj(_twiddle(twiddles, k, sN)))   # × e^{2πik/N}
     return Ur + Br - Oi, -(Ui + Bi + Or)                       # conj(Z_k) = conj(E + iO)
 end
 
 # One pass, inverse kinds, 2a: for each line and pair, from its four real coefficients,
 # conj(Z_kk) and conj(Z_b) into registers
 @inline function _dct3_read(buf, twiddles, tl, item, ::Val{M}, ::Val{CAP}, bb::Val) where {M, CAP}
-    (; N, lgN, ns, re, im) = tl
+    (; N, lgN, lines, tw, re, im) = tl
     I = typeof(N)
-    L = N >> 1
-    lgH = lgN - I(2)                                       # log₂ of the pairs per line
+    units = _shl(lines, lgN - I(2))                        # L/2 pairs per line
+    sN, sQ = _shr(tw, lgN), _shr(tw, lgN + I(2))
     return ntuple(@inline(k -> begin
         u = item + I((k - 1) * GROUP)
-        l = u >> lgH
-        kk = u & ((one(I) << lgH) - one(I))
-        pb = kk == zero(I) ? L >> 1 : L - kk
-        a = _swizzle(l * L + kk, bb)
-        b = _swizzle(l * L + pb, bb)
-        if l < ns * I(M)
+        if u < units
+            kk, pb, line = _pair(u, N)
+            a, b = Int(_swizzle(line | kk, bb)), Int(_swizzle(line | pb, bb))
             @inbounds ra, ia, rb, ib = buf[re + a], buf[im + a], buf[re + b], buf[im + b]
             # X_k, X_{N-k}, X_{L-k}, X_{L+k}, then X_{L-k}, X_{L+k}, X_k, X_{N-k}; for kk = 0
             # X_0, 0, X_L, X_L, then X_{L/2}, X_{3L/2}, X_{L/2}, X_{3L/2} (selected, not branched:
             # a warp would run both branches)
             z0 = kk == zero(I)
-            (_dct3_point(ra, ifelse(z0, zero(ra), ib), ifelse(z0, ia, rb), ia, kk, lgN, twiddles)...,
-             _dct3_point(rb, ifelse(z0, ib, ia), ifelse(z0, rb, ra), ib, pb, lgN, twiddles)...)
+            (_dct3_point(ra, ifelse(z0, zero(ra), ib), ifelse(z0, ia, rb), ia, kk, sN, sQ, twiddles)...,
+             _dct3_point(rb, ifelse(z0, ib, ia), ifelse(z0, rb, ra), ib, pb, sN, sQ, twiddles)...)
         else
             ntuple(_ -> zero(eltype(buf)), Val(4))
         end
@@ -548,19 +570,16 @@ end
 # One pass, inverse kinds, 2b: each pair's conj(Z_kk) and conj(Z_b) into local memory, in
 # bit-reversed order
 @inline function _dct3_write!(buf, P, tl, item, ::Val{M}, ::Val{CAP}, bb::Val) where {M, CAP}
-    (; N, lgN, ns, re, im) = tl
+    (; N, lgN, lines, re, im) = tl
     I = typeof(N)
-    L = N >> 1
-    lgH = lgN - I(2)
+    units = _shl(lines, lgN - I(2))
     ntuple(@inline(k -> begin
         u = item + I((k - 1) * GROUP)
-        l = u >> lgH
-        if l < ns * I(M)
-            kk = u & ((one(I) << lgH) - one(I))
-            pb = kk == zero(I) ? L >> 1 : L - kk
+        if u < units
+            kk, pb, line = _pair(u, N)
             zr, zi, wr, wi = P[k]
-            a = _swizzle(l * L + _bitreverse(kk, lgN - one(I)), bb)
-            b = _swizzle(l * L + _bitreverse(pb, lgN - one(I)), bb)
+            a = Int(_swizzle(line | _bitreverse(kk, lgN - one(I)), bb))
+            b = Int(_swizzle(line | _bitreverse(pb, lgN - one(I)), bb))
             @inbounds buf[re + a], buf[im + a] = zr, zi
             @inbounds buf[re + b], buf[im + b] = wr, wi
         end
@@ -570,25 +589,24 @@ end
 end
 
 # One pass, 3: one radix-2 stage of half-span h = 2^lh, the butterflies (i, i + h) in blocks of
-# 2h, N/4 per line
+# 2h, N/4 per line: butterfly u = l·N/4 + t is at i = l·L + (t ÷ h)·2h + t mod h = 2u - u mod h
 @inline function _radix2!(buf, twiddles, tl, lh, item, ::Val{M}, ::Val{CAP}, bb::Val) where {M, CAP}
-    (; N, lgN, ns, re, im) = tl
-    I = typeof(N)
-    L = N >> 1
-    h = one(I) << lh
+    (; lgN, lines, tw, re, im) = tl
+    I = typeof(lgN)
+    h = _shl(one(I), lh)
     dh = _swizzle(h, bb)                                   # point i + h: i ⊻ h
+    st = _shr(tw, lh + one(I))                             # e^{-2πi pos/2h}
+    units = _shl(lines, lgN - I(2))
     ntuple(@inline(k -> begin
         u = item + I((k - 1) * GROUP)
-        l = u >> (lgN - I(2))
-        if l < ns * I(M)
-            t = u & ((N >> 2) - one(I))
-            pos = t & (h - one(I))
-            a0 = _swizzle(l * L + (t >> lh) * I(2) * h + pos, bb)
-            a1 = a0 ⊻ dh
-            @inbounds ar, ai, br, bi = buf[re + a0], buf[im + a0], buf[re + a1], buf[im + a1]
-            tr, ti = _cmul(br, bi, _twiddle(twiddles, pos, lh + one(I)))     # e^{-2πi pos/2h}
-            @inbounds buf[re + a0], buf[im + a0] = ar + tr, ai + ti
-            @inbounds buf[re + a1], buf[im + a1] = ar - tr, ai - ti
+        if u < units
+            pos = u & (h - one(I))
+            a0 = _swizzle(((u ⊻ pos) << 1) | pos, bb)
+            i0, i1 = Int(a0), Int(a0 ⊻ dh)
+            @inbounds ar, ai, br, bi = buf[re + i0], buf[im + i0], buf[re + i1], buf[im + i1]
+            tr, ti = _cmul(br, bi, _twiddle(twiddles, pos, st))
+            @inbounds buf[re + i0], buf[im + i0] = ar + tr, ai + ti
+            @inbounds buf[re + i1], buf[im + i1] = ar - tr, ai - ti
         end
         nothing
     end), Val(cld(CAP, 4GROUP)))
@@ -596,48 +614,48 @@ end
 end
 
 # One pass, 3: two radix-2 stages, of half-spans h = 2^lh and 2h, on the points (i, i + h,
-# i + 2h, i + 3h) in blocks of 4h, N/8 per line
+# i + 2h, i + 3h) in blocks of 4h, N/8 per line: butterfly u is at i = 4u - 3(u mod h)
 @inline function _radix4!(buf, twiddles, tl, lh, item, ::Val{M}, ::Val{CAP}, bb::Val) where {M, CAP}
-    (; N, lgN, ns, re, im) = tl
-    I = typeof(N)
-    L = N >> 1
-    h = one(I) << lh
+    (; lgN, lines, tw, re, im) = tl
+    I = typeof(lgN)
+    h = _shl(one(I), lh)
     d1 = _swizzle(h, bb)                                   # points i + h, i + 2h: i ⊻ h, i ⊻ 2h
     d2 = _swizzle(I(2) * h, bb)
+    sA = _shr(tw, lh + one(I))                             # e^{-2πi pos/2h}
+    sB = sA >> 1                                           # e^{-2πi pos/4h}
+    units = _shl(lines, lgN - I(3))
     ntuple(@inline(k -> begin
         u = item + I((k - 1) * GROUP)
-        l = u >> (lgN - I(3))
-        if l < ns * I(M)
-            t = u & ((N >> 3) - one(I))
-            pos = t & (h - one(I))
-            a0 = _swizzle(l * L + (t >> lh) * I(4) * h + pos, bb)
-            a1 = a0 ⊻ d1
+        if u < units
+            pos = u & (h - one(I))
+            a0 = _swizzle(((u ⊻ pos) << 2) | pos, bb)
             a2 = a0 ⊻ d2
-            a3 = a2 ⊻ d1
-            @inbounds a0r, a0i, a1r, a1i = buf[re + a0], buf[im + a0], buf[re + a1], buf[im + a1]
-            @inbounds a2r, a2i, a3r, a3i = buf[re + a2], buf[im + a2], buf[re + a3], buf[im + a3]
-            wA = _twiddle(twiddles, pos, lh + one(I))      # e^{-2πi pos/2h}
-            wB = _twiddle(twiddles, pos, lh + I(2))        # e^{-2πi pos/4h}
+            i0, i1, i2, i3 = Int(a0), Int(a0 ⊻ d1), Int(a2), Int(a2 ⊻ d1)
+            @inbounds a0r, a0i, a1r, a1i = buf[re + i0], buf[im + i0], buf[re + i1], buf[im + i1]
+            @inbounds a2r, a2i, a3r, a3i = buf[re + i2], buf[im + i2], buf[re + i3], buf[im + i3]
+            wA = _twiddle(twiddles, pos, sA)
+            wB = _twiddle(twiddles, pos, sB)
             tr, ti = _cmul(a1r, a1i, wA)
             b0r, b0i, b1r, b1i = a0r + tr, a0i + ti, a0r - tr, a0i - ti
             tr, ti = _cmul(a3r, a3i, wA)
             b2r, b2i, b3r, b3i = a2r + tr, a2i + ti, a2r - tr, a2i - ti
             tr, ti = _cmul(b2r, b2i, wB)
-            @inbounds buf[re + a0], buf[im + a0], buf[re + a2], buf[im + a2] = b0r + tr, b0i + ti, b0r - tr, b0i - ti
+            @inbounds buf[re + i0], buf[im + i0], buf[re + i2], buf[im + i2] = b0r + tr, b0i + ti, b0r - tr, b0i - ti
             tr, ti = _cmul(b3r, b3i, wB)
             tr, ti = ti, -tr                               # × e^{-2πi (pos + h)/4h}: -i wB
-            @inbounds buf[re + a1], buf[im + a1], buf[re + a3], buf[im + a3] = b1r + tr, b1i + ti, b1r - tr, b1i - ti
+            @inbounds buf[re + i1], buf[im + i1], buf[re + i3], buf[im + i3] = b1r + tr, b1i + ti, b1r - tr, b1i - ti
         end
         nothing
     end), Val(cld(CAP, 8GROUP)))
     return nothing
 end
 
-# One pass, forward kinds: Y_k and Y_{N-k}, scaled, from A = Z_k and B = conj(Z_{L-k})
-@inline function _dct2_point(Ar, Ai, Br, Bi, k, tl, twiddles, flip::Bool)
-    (; N, lgN, sc0, sc1) = tl
-    Or, Oi = _cmul(Ai - Bi, Br - Ar, _twiddle(twiddles, k, lgN))                # -i e^{-2πik/N} (A - B)
-    ur, ui = _cmul(Ar + Br + Or, Ai + Bi + Oi, _twiddle(twiddles, k, lgN + typeof(N)(2)))   # × e^{-iπk/2N}
+# One pass, forward kinds: Y_k and Y_{N-k}, scaled, from A = Z_k and B = conj(Z_{L-k}) (sN and
+# sQ: the strides of e^{-2πik/N} and e^{-iπk/2N})
+@inline function _dct2_point(Ar, Ai, Br, Bi, k, tl, sN, sQ, twiddles, flip::Bool)
+    (; N, sc0, sc1) = tl
+    Or, Oi = _cmul(Ai - Bi, Br - Ar, _twiddle(twiddles, k, sN))               # -i e^{-2πik/N} (A - B)
+    ur, ui = _cmul(Ar + Br + Or, Ai + Bi + Oi, _twiddle(twiddles, k, sQ))     # × e^{-iπk/2N}
     return ur * _coefficient_scale(sc0, sc1, k, flip), -ui * _coefficient_scale(sc0, sc1, N - k, flip)
 end
 
@@ -645,27 +663,25 @@ end
 # coefficients, scaled, in place (a pair's floats are its own: no barrier between reads and
 # writes)
 @inline function _dct2!(buf, twiddles, tl, flip::Bool, item, ::Val{M}, ::Val{CAP}, bb::Val) where {M, CAP}
-    (; N, lgN, ns, sc0, sc1, re, im) = tl
+    (; N, lgN, lines, tw, sc0, sc1, re, im) = tl
     I = typeof(N)
     T = eltype(buf)
     L = N >> 1
-    lgH = lgN - I(2)                                       # log₂ of the pairs per line
+    units = _shl(lines, lgN - I(2))                        # L/2 pairs per line
+    sN, sQ = _shr(tw, lgN), _shr(tw, lgN + I(2))
     ntuple(@inline(k -> begin
         u = item + I((k - 1) * GROUP)
-        l = u >> lgH
-        if l < ns * I(M)
-            kk = u & ((one(I) << lgH) - one(I))
-            pb = kk == zero(I) ? L >> 1 : L - kk
-            a = _swizzle(l * L + kk, bb)
-            b = _swizzle(l * L + pb, bb)
+        if u < units
+            kk, pb, line = _pair(u, N)
+            a, b = Int(_swizzle(line | kk, bb)), Int(_swizzle(line | pb, bb))
             @inbounds Ar, Ai, Pr, Pi = buf[re + a], buf[im + a], buf[re + b], buf[im + b]
             # Y_k, Y_{N-k} from Z_k, conj(Z_{L-k}); Y_{L-k}, Y_{L+k} from Z_{L-k}, conj(Z_k). For
             # kk = 0, the first with B = conj(Z_0) gives Y_0 (and 0), the second with
             # B = conj(Z_{L/2}) gives Y_{L/2}, Y_{3L/2}, and Y_L comes apart. (Selected, not
             # branched: a warp would run both branches.)
             z0 = kk == zero(I)
-            r1, s1 = _dct2_point(Ar, Ai, ifelse(z0, Ar, Pr), ifelse(z0, -Ai, -Pi), kk, tl, twiddles, flip)
-            r2, s2 = _dct2_point(Pr, Pi, ifelse(z0, Pr, Ar), ifelse(z0, -Pi, -Ai), pb, tl, twiddles, flip)
+            r1, s1 = _dct2_point(Ar, Ai, ifelse(z0, Ar, Pr), ifelse(z0, -Ai, -Pi), kk, tl, sN, sQ, twiddles, flip)
+            r2, s2 = _dct2_point(Pr, Pi, ifelse(z0, Pr, Ar), ifelse(z0, -Pi, -Ai), pb, tl, sN, sQ, twiddles, flip)
             yL = sqrt(T(2)) * (Ar - Ai) * _coefficient_scale(sc0, sc1, L, flip)
             @inbounds buf[re + a], buf[im + a] = r1, ifelse(z0, yL, s2)
             @inbounds buf[re + b], buf[im + b] = r2, ifelse(z0, s2, s1)
@@ -678,29 +694,25 @@ end
 # One pass, 5: the lines into the destination, M·n (forward) or M·N (inverse) contiguous floats
 # per segment: forward kinds the real coefficients; inverse kinds value j from v at Makhoul's
 # place p, local memory holding conj(z) (so v_p is minus its float for odd p).
-@inline function _onepass_store!(y, buf, members, tl, E, item, ::Val{M}, ::Val{CAP}, ::Val{forward},
+@inline function _onepass_store!(y, buf, members, tl, E, item, m::Val{M}, ::Val{CAP}, ::Val{forward},
                                  bb::Val) where {M, CAP, forward}
     (; N, n, lgN, first, ns, re, im) = tl
     I = typeof(N)
     L = N >> 1
     nw = forward ? n : N
     ntuple(@inline(k -> begin
-        f = item + I((k - 1) * GROUP)
-        sl = (f >> lgN) ÷ I(M)
-        q = f - sl * I(M) * N
-        if sl < ns && q < I(M) * nw
-            j, m = divrem(q, I(M))
-            l = sl * I(M) + m
-            if forward
-                a = _swizzle(l * L + (j & (L - one(I))), bb)
-                @inbounds v = buf[ifelse(j >= L, im, re) + a]
-            else
-                p = _makhoul(j, N)
-                a = _swizzle(l * L + (p >> 1), bb)
-                @inbounds w = buf[ifelse(isodd(p), im, re) + a]
-                v = ifelse(isodd(p), -w, w)
-            end
-            @inbounds y[members[2, first + sl] * E + q + one(I)] = v
+        sl, j, mm = _split(item + I((k - 1) * GROUP), tl, m)
+        line = _shl(sl * I(M) + mm, lgN - one(I))                # l·L, for line l = sl·M + m
+        if forward
+            a = ifelse(j >= L, I(im), I(re)) + _swizzle(line | (j & (L - one(I))), bb)
+        else
+            p = _makhoul(j, N)
+            a = ifelse(isodd(p), I(im), I(re)) + _swizzle(line | (p >> 1), bb)
+        end
+        if sl < ns && j < nw
+            @inbounds w = buf[Int(a)]
+            v = forward ? w : ifelse(isodd(_makhoul(j, N)), -w, w)
+            @inbounds y[members[I(2) * (first + sl) + I(2)] * E + j * I(M) + mm + one(I)] = v
         end
         nothing
     end), Val(cld(CAP, GROUP)))
@@ -719,7 +731,7 @@ end
     buf = @localmem eltype(y) (_local_floats(CAP, eltype(y)),)
     I = eltype(classes)
     item = (@index(Local, Linear) - 1) % I
-    tl = _onepass_tile(classes, scales, (@index(Group, Linear) - 1) % I, m, cap, bb)
+    tl = _onepass_tile(classes, scales, twiddles, (@index(Group, Linear) - 1) % I, m, cap, bb)
     _onepass_load!(buf, x, members, tl, Ein, item, m, cap, fw, flip, bb)
     @synchronize
     if !forward
@@ -741,7 +753,10 @@ end
         _dct2!(buf, twiddles, tl, flip, item, m, cap, bb)
         @synchronize
     end
-    _onepass_store!(y, buf, members, tl, Eout, item, m, cap, fw, bb)
+    # (The store takes its floats as item ⊻ 1, not item: a warp still takes the same floats, but
+    # otherwise its index arithmetic is the load's, which the compiler then keeps in registers
+    # through every phase instead of doing it again.)
+    _onepass_store!(y, buf, members, tl, Eout, item ⊻ one(I), m, cap, fw, bb)
 end
 
 end

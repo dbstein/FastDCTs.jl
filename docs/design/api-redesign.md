@@ -341,6 +341,24 @@ writes only the first N÷2+1 of its conjugate-symmetric sequence.
   - The H100 has 1.6× the memory bandwidth, so it stays ahead on large batches. At 10⁴ fibers
     the RTX PRO 6000's 128 MB L2 cache holds the whole batch, and it is faster in Float32.
 
+- **The one-pass kernel's index arithmetic (2026-12-22).** About 70% of its instructions were
+  integer index arithmetic, with no divisions left in the loops. What helped:
+  - LLVM's bit-reverse intrinsic: one instruction (`Base.bitreverse` is written in shifts and
+    masks, about 15);
+  - shift amounts masked to below the bit width (Julia's shifts handle every amount, with
+    selects the GPU executes);
+  - local-memory indices widened to `Int` before the planes' constant offsets are added, so
+    that the offsets fold into the accesses;
+  - the store taking its floats as `item ⊻ 1`: otherwise the compiler keeps the load's index
+    arithmetic in registers through every phase (75–90 registers for `Dual` values).
+
+  Registers per thread: Float32 48 → 40, `Dual{4, Float32}` 80 → 48, `Dual{4, Float64}`
+  128 → 80; 20–25% fewer instructions. At 10⁵ fibers (N from 32 to 256), forward/inverse:
+  Float32 1.17–1.19× faster on an RTX A6000, 1.10× on an H100, 1.12× on an RTX PRO 6000;
+  `Dual{4, Float32}` 1.16–1.24×, 1.39–1.48×, 1.15–1.20×; `Dual{4, Float64}` 1.27–1.31× on the
+  H100 (on the others, Float64 arithmetic is the limit). Stepping each index from one float
+  to the next, instead of splitting it again, took as many instructions and more registers.
+
 ## Implementation order
 
 1. Single-fiber CPU plans: kind types, one plan type with `n ≤ N`, generic `V`, `bfft`, internal
