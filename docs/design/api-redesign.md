@@ -376,12 +376,16 @@ writes only the first N÷2+1 of its conjugate-symmetric sequence.
   - other sizes (48 to 224), `SVector{3, T}`: Float32 1.98 → 0.61 ms on an RTX A6000, 805 →
     399 µs on an H100, 982 → 325 µs on an RTX PRO 6000; Float64 1.31 → 0.63 ms on the H100;
     `Dual{4, Float32}` 3.71 → 1.15 ms and `Dual{4, Float64}` 5.73 → 2.32 ms on the H100.
-  - powers of two, against the one-pass kernel: FFTL in place is faster for large batches
-    (Float32 508 → 369 µs, `Dual{4, Float32}` 2.42 → 1.00 ms, `Dual{4, Float64}` 2.65 → 2.04 ms
-    on the H100; Float64 about even, 695 → 649 µs), slower for small ones (Float32 on the
-    A6000: 22 → 38 µs for 10³ fibers, 85 → 104 µs for 10⁴), where its one launch per size
-    costs the CPU about 4 µs each and its workgroups are small. So powers of two stay in the
-    one-pass kernel for now.
+  - powers of two, against the one-pass kernel. The prototype seemed faster for large batches
+    (Float32 508 → 369 µs on the H100), but the plans' times included range checks of every
+    segment on the CPU, about 190 µs per call at 10⁵ segments (CPU batches too). Each plan now
+    keeps the furthest extents of its segments (`_Extent`), so a call checks in constant time.
+    After that, at 10⁵ fibers, one pass against FFTL in place: Float32 572 / 640 µs on the A6000,
+    360 / 391 µs on the H100, 410 / 402 µs on the RTX PRO 6000; Float64 3.36 / 3.06 ms, 551 /
+    768 µs, 1.32 / 1.28 ms; `Dual{4, Float64}` 15.4 / 14.0 ms, 2.32 / 2.18 ms, 5.68 / 5.08 ms.
+    For small batches the one-pass kernel wins (Float32 on the A6000: 22 against 38 µs for 10³
+    fibers), where FFTL's one launch per size costs the CPU about 4 µs each and its workgroups
+    are small. So powers of two stay in the one-pass kernel for now.
   - the layout of FFTL's arrays: plain (N × M·S, along dimension 1) or strided (M × N × S,
     along dimension 2, as the segments keep their floats); strided from M = 4 floats per value
     on (numbers in `_strided`).
@@ -389,12 +393,12 @@ writes only the first N÷2+1 of its conjugate-symmetric sequence.
     array size and takes a workgroup's lines as a divisor of their number. Float64 on the A6000,
     plain layout: 4.24 → 3.01 ms (powers of two), 5.22 → 4.23 ms (other sizes); elsewhere within
     ±5%.
-  - still 1.3–1.8× slower than FFTL's DCTs of plain arrays of the same sizes (Float32 on the
-    H100: 369 against 209 µs). In the plain layout neighbouring threads read floats M apart; in
-    the strided layout FFTL's workgroups take one segment each, only M lines. FFTL changes that
-    would help: strided workgroups over several segments; the fast parameter-block launch for
-    other argument types; compiling each pass once (it compiles for CuArrays at plan time, then
-    again for our arrays).
+  - still up to 1.7× slower than FFTL's DCTs of plain arrays of the same sizes (Float32 on the
+    H100: 391 against 228 µs; 1.0–1.3× on the A6000 and the RTX PRO 6000). In the plain layout
+    neighbouring threads read floats M apart; in the strided layout FFTL's workgroups take one
+    segment each, only M lines. FFTL changes that would help: strided workgroups over several
+    segments; the fast parameter-block launch for other argument types; compiling each pass
+    once (it compiles for CuArrays at plan time, then again for our arrays).
 
 ## Implementation order
 

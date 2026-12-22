@@ -126,6 +126,30 @@ nothing. Plans are immutable and may be used from any number of threads at once.
 
 Properties: `segments`, `ordering`, `flags`, `ntasks` (as given), `tasks` (as used).
 """
+# For arrays of r elements per value: the last element of the source and of the destination
+# that the segments take, and whether their outputs overlap. A plan works these out for each r
+# that divides M when it is made, so that a call checks its arrays in constant time.
+struct _Extent
+    r::Int
+    input_end::Int
+    output_end::Int
+    overlap::Bool
+end
+
+function _extents(::Type{K}, ::Val{M}, s::Segments, output_order::Vector{Int}) where {K, M}
+    in_starts, in_lengths = K <: ForwardKind ? (s.value_starts, s.N) : (s.coefficient_starts, s.n)
+    out_starts, out_lengths = K <: ForwardKind ? (s.coefficient_starts, s.n) : (s.value_starts, s.N)
+    map(filter(r -> M % r == 0, 1:M)) do r
+        input_end = maximum((in_starts[f] - 1 + r * in_lengths[f] for f in eachindex(in_starts)); init = 0)
+        output_end, overlap = 0, false
+        for f in output_order
+            overlap |= out_starts[f] <= output_end
+            output_end = max(output_end, out_starts[f] - 1 + r * out_lengths[f])
+        end
+        _Extent(r, input_end, output_end, overlap)
+    end
+end
+
 struct BatchedDCTPlan{K <: TransformKind, T <: Union{Float32, Float64}, M, P} <: AbstractBatchedDCTPlan{K, T, M}
     segments::Segments
     plans::Vector{DCTPlan{K, T, M, P}}   # one per class: the segments of one (N, n)
@@ -134,6 +158,7 @@ struct BatchedDCTPlan{K <: TransformKind, T <: Union{Float32, Float64}, M, P} <:
     pieces::Vector{UnitRange{Int}}       # ranges of `order` of about equal work
     tasks::Int                           # the tasks that share the pieces, the calling one included
     output_order::Vector{Int}            # the segments by where their outputs start
+    extents::Vector{_Extent}
     maxN::Int                            # largest N: the size of the scratch
     ordering::Symbol
     flags::UInt32
@@ -205,8 +230,8 @@ function _batched_plan(::Type{K}, ::Type{T}, ::Val{M}, s::Segments, ordering::Sy
     tasks, pieces = _pieces(order, s.N, M, ntasks)
     output_order = sortperm(out_starts)
     maxN = maximum(s.N; init = 0)
-    return BatchedDCTPlan{K, T, M, P}(s, plans, class, order, pieces, tasks, output_order, maxN,
-                                      ordering, flags, ntasks)
+    return BatchedDCTPlan{K, T, M, P}(s, plans, class, order, pieces, tasks, output_order,
+                                      _extents(K, Val(M), s, output_order), maxN, ordering, flags, ntasks)
 end
 
 # Below this much work (in units of _work) a batch runs in one task: about 70 µs on one thread.
@@ -323,6 +348,7 @@ _in_host_memory(A::AbstractArray) = pointer(A) isa Ptr
     throw(ArgumentError(lazy"the $what is a $(typeof(A)), not in CPU memory: for GPU arrays, make the plan from a GPU array (with FFTL loaded, `using FFTL`)"))
 
 function _check_input_ranges(p::AbstractBatchedDCTPlan, len::Int, r::Int)
+    _extent(p, r).input_end <= len && return nothing
     starts, lengths = _input_starts(p), _input_lengths(p)
     for f in eachindex(starts)
         last = starts[f] - 1 + r * lengths[f]
@@ -332,6 +358,8 @@ function _check_input_ranges(p::AbstractBatchedDCTPlan, len::Int, r::Int)
 end
 # the outputs, by where they start: each must start after the previous one ends
 function _check_output_ranges(p::AbstractBatchedDCTPlan, len::Int, r::Int)
+    e = _extent(p, r)
+    !e.overlap && e.output_end <= len && return nothing
     starts, lengths = _output_starts(p), _output_lengths(p)
     previous, previous_end = 0, 0
     for f in p.output_order
@@ -340,6 +368,12 @@ function _check_output_ranges(p::AbstractBatchedDCTPlan, len::Int, r::Int)
     end
     previous_end <= len || _throw_range("destination", previous, starts[previous], previous_end, len)
     return nothing
+end
+function _extent(p::AbstractBatchedDCTPlan, r::Int)
+    for e in p.extents
+        e.r == r && return e
+    end
+    throw(ArgumentError(lazy"no extents for $r elements per value"))
 end
 @noinline _throw_range(what::String, f::Int, first::Int, last::Int, len::Int) =
     throw(DimensionMismatch(lazy"segment $f takes elements $first:$last of the $what, which has $len"))

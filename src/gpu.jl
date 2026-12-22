@@ -32,6 +32,7 @@ Properties: `segments`, `ordering`, `backend`.
 struct GPUBatchedDCTPlan{K, T, M, B, E} <: AbstractBatchedDCTPlan{K, T, M}
     segments::Segments
     output_order::Vector{Int}    # the segments by where their outputs start
+    extents::Vector{_Extent}
     ordering::Symbol
     backend::B                   # a KernelAbstractions GPU backend
     exec::E                      # device tables and FFTL plans (ext/FastDCTsFFTLExt.jl)

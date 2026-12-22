@@ -21,7 +21,7 @@ module FastDCTsFFTLExt
 
 using FastDCTs: FastDCTs, Segments, GPUBatchedDCTPlan, ValuesToCoefficients, CoefficientsToValues,
     DCT2, DCT3, ForwardKind, InverseKind, ChebyshevKind, _elements_per_value, _check_input_ranges,
-    _check_output_ranges
+    _check_output_ranges, _extents
 import FFTL
 import KernelAbstractions as KA
 using KernelAbstractions: @kernel, @index, @Const, @localmem, @synchronize
@@ -149,8 +149,9 @@ function FastDCTs._gpu_batched_plan(backend::KA.Backend, ::Type{K}, ::Type{T}, :
     exec = Execution(_to_device(backend, I.(classes)), _to_device(backend, I.(table)),
                      _to_device(backend, scales), onepass_end, _to_device(backend, twiddles), Val(CAP),
                      fftl_classes)
+    output_order = sortperm(out_starts)
     return GPUBatchedDCTPlan{K, T, M, typeof(backend), typeof(exec)}(
-        s, sortperm(out_starts), ordering, backend, exec)
+        s, output_order, _extents(K, Val(M), s, output_order), ordering, backend, exec)
 end
 
 # FFTL compiles its CUDA kernels for the plan's CuArrays; for other array types (as
