@@ -77,11 +77,11 @@ mul!(ud, p, Xd)                                    # queued on the task's stream
 
 - The results agree with the CPU's to rounding. Calls are asynchronous, and a plan holds
   scratch memory on the device: don't run one plan from two tasks at once.
-- Sizes N that are powers of two (up to segments of 32 KiB) are transformed in one kernel, in
-  the GPU's local memory. For the other sizes each call launches a kernel that gathers the
-  segments, one FFTL DCT per size (N, n) and a kernel that scatters the results; see
-  [Benchmarks](#benchmarks) for timings. Queueing a call costs the CPU 10–35 µs, so small
-  batches (below about 50 segments) are faster on the CPU.
+- Sizes N that are powers of two, from 4 up (to segments of a little under 32 KiB), are
+  transformed in one kernel, in the GPU's local memory. For the other sizes each call launches
+  a kernel that gathers the segments, one FFTL DCT per size (N, n) and a kernel that scatters
+  the results; see [Benchmarks](#benchmarks) for timings. Queueing a call costs the CPU
+  10–35 µs, so small batches (below about 50 segments) are faster on the CPU.
 - FFTL compiles kernels for each shape it transforms: the first GPU plan and call in a
   session take about 25 s, and each new combination of a size (N, n) and its number of
   segments 0.3–1 s, mostly on its first call. Plans for a batch whose numbers of segments

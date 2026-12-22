@@ -62,15 +62,18 @@ end
 
 # A batch stored as JellySim stores fibers: the values of all fibers in one vector of
 # SVector{3}s, their coefficients in one vector of floats (or Duals), fiber after fiber; each
-# fiber has N values, N drawn from SIZES, and N coefficients.
-const SIZES = (32, 64, 128, 256)
-function batch(::Type{T}, fibers) where T
-    N = rand(SIZES, fibers)
+# fiber has N values, N drawn from `sizes`, and N coefficients. On GPUs, powers of two go
+# through the one-pass kernel and other sizes through FFTL: the batches are timed with both,
+# the other sizes chosen with small prime factors and about the same average.
+const POWERS_OF_TWO = (32, 64, 128, 256)
+const OTHER_SIZES = (48, 96, 160, 224)
+function batch(::Type{T}, fibers, sizes) where T
+    N = rand(sizes, fibers)
     s = Segments(N, cumsum([1; N[1:end-1]]), cumsum([1; 3N[1:end-1]]))
     return s, randvalues(SVector{3, T}, sum(N)), zeros(T, 3sum(N))
 end
 
-function batches(; fibers = (10^3, 10^4, 10^5), gpu = CUDA.functional())
+function batches(sizes; fibers = (10^3, 10^4, 10^5), gpu = CUDA.functional())
     threads = Threads.nthreads()
     columns = ["fibers", "values", "CPU, 1 thread", "CPU, $threads threads"]
     gpu && append!(columns, ["GPU", "GPU speedup over $threads threads"])
@@ -78,7 +81,7 @@ function batches(; fibers = (10^3, 10^4, 10^5), gpu = CUDA.functional())
     println("|", repeat("---:|", length(columns)))
     for T in (Float64, Float32, Dual4{Float64}), F in fibers
         V = SVector{3, T}
-        s, X, C = batch(T, F)
+        s, X, C = batch(T, F, sizes)
         plans = [plan_chebyshev_transform(V, s; ntasks) for ntasks in (1, threads)]
         cpu = [seconds(@be mul!($C, $p, $X) seconds = 1) for p in plans]
         row = Any[F, typename(V), timestr.(cpu)...]
@@ -112,5 +115,7 @@ println("CPU: ", Sys.cpu_info()[1].model, ", ", Threads.nthreads(), " threads; J
 CUDA.functional() && println("GPU: ", CUDA.name(CUDA.device()), "; a plain copy moves ", copy_bandwidth(), " GB/s")
 println("\nValues → coefficients, one vector, one thread:\n")
 single_transforms()
-println("\nValues → coefficients, batches of fibers with N from $(SIZES) (N coefficients each):\n")
-batches()
+for sizes in (POWERS_OF_TWO, OTHER_SIZES)
+    println("\nValues → coefficients, batches of fibers with N from $(sizes) (N coefficients each):\n")
+    batches(sizes)
+end
