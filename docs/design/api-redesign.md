@@ -363,6 +363,38 @@ writes only the first N÷2+1 of its conjugate-symmetric sequence.
   FFTL's DCTs alone, on matrices already in their layout, are 1.1–2.3× faster than it (most in
   Float32: 221 µs against 512 µs on an H100). It is bound by instruction issue: mostly the
   layout's address arithmetic (the swizzle, Makhoul's order) and local-memory traffic.
+- **FFTL reading and writing the segments in place (2026-12-22).** For every size we use
+  (powers of two and 48, 96, 160, 224 among them) FFTL's DCT-II and DCT-III already run in one
+  kernel: Makhoul's permutation, the complex FFT of N/2 and the post-processing. The only other
+  passes through memory were our gather and scatter. FFTL's kernels index their arrays
+  linearly, so arrays whose `getindex`/`setindex!` map an index to a segment's float (with the
+  scaling, signs, zeros and truncation) replace both (`_SegmentArray`). FFTL's KernelAbstractions
+  path (Metal, JLArrays) takes them as they are; its CUDA path compiles each pass for the
+  plan's CuArrays, and our fork's branch `array-hooks` (github.com/dbstein/FFTL.jl) compiles it
+  for other argument types on their first call. At 10⁵ fibers, values to coefficients, the old
+  path (gather, DCTs, scatter) against the new:
+  - other sizes (48 to 224), `SVector{3, T}`: Float32 1.98 → 0.61 ms on an RTX A6000, 805 →
+    399 µs on an H100, 982 → 325 µs on an RTX PRO 6000; Float64 1.31 → 0.63 ms on the H100;
+    `Dual{4, Float32}` 3.71 → 1.15 ms and `Dual{4, Float64}` 5.73 → 2.32 ms on the H100.
+  - powers of two, against the one-pass kernel: FFTL in place is faster for large batches
+    (Float32 508 → 369 µs, `Dual{4, Float32}` 2.42 → 1.00 ms, `Dual{4, Float64}` 2.65 → 2.04 ms
+    on the H100; Float64 about even, 695 → 649 µs), slower for small ones (Float32 on the
+    A6000: 22 → 38 µs for 10³ fibers, 85 → 104 µs for 10⁴), where its one launch per size
+    costs the CPU about 4 µs each and its workgroups are small. So powers of two stay in the
+    one-pass kernel for now.
+  - the layout of FFTL's arrays: plain (N × M·S, along dimension 1) or strided (M × N × S,
+    along dimension 2, as the segments keep their floats); strided from M = 4 floats per value
+    on (numbers in `_strided`).
+  - segment counts rounded up to a multiple of the largest power of two ≤ S/8: FFTL compiles per
+    array size and takes a workgroup's lines as a divisor of their number. Float64 on the A6000,
+    plain layout: 4.24 → 3.01 ms (powers of two), 5.22 → 4.23 ms (other sizes); elsewhere within
+    ±5%.
+  - still 1.3–1.8× slower than FFTL's DCTs of plain arrays of the same sizes (Float32 on the
+    H100: 369 against 209 µs). In the plain layout neighbouring threads read floats M apart; in
+    the strided layout FFTL's workgroups take one segment each, only M lines. FFTL changes that
+    would help: strided workgroups over several segments; the fast parameter-block launch for
+    other argument types; compiling each pass once (it compiles for CuArrays at plan time, then
+    again for our arrays).
 
 ## Implementation order
 

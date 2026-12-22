@@ -17,12 +17,14 @@ and likewise `plan_ichebyshev_transform`, `plan_dct2` and `plan_dct3`. Needs FFT
 Apply it with `mul!(Y, p, X)`, as a `BatchedDCTPlan`, where `X` and `Y` are GPU vectors on the
 plan's backend (or contiguous views of them). Differences from the CPU:
 - The call returns once the work is queued, on the task's stream, like other GPU operations.
-- A plan holds its scratch memory on the device, so it must not run on two streams at once
-  (from two tasks, for example). Make one plan per stream.
+- FFTL's plans for some sizes hold scratch memory on the device, so a plan must not run on
+  two streams at once (from two tasks, for example). Make one plan per stream.
 - Sizes N that are powers of two, from 4 up, are transformed in one kernel, in the GPU's
   local memory (if a segment's values fit in a little under 32 KiB). The others go through
-  FFTL's real DCTs (one per size of the batch), with a kernel before and one after that move
-  the segments into place. The results agree with the CPU's to rounding (not bitwise).
+  FFTL's real DCTs (one per size of the batch), which read the segments and write the results
+  in place; on CUDA GPUs they need FFTL from the branch `array-hooks` of
+  github.com/dbstein/FFTL.jl until it is in a release. The results agree with the CPU's to
+  rounding (not bitwise).
 - `flags` and `ntasks` don't apply.
 
 Properties: `segments`, `ordering`, `backend`.
@@ -32,7 +34,7 @@ struct GPUBatchedDCTPlan{K, T, M, B, E} <: AbstractBatchedDCTPlan{K, T, M}
     output_order::Vector{Int}    # the segments by where their outputs start
     ordering::Symbol
     backend::B                   # a KernelAbstractions GPU backend
-    exec::E                      # device tables, scratch and FFTL plans (ext/FastDCTsFFTLExt.jl)
+    exec::E                      # device tables and FFTL plans (ext/FastDCTsFFTLExt.jl)
 end
 
 # Where an array is: nothing for the CPU, else its KernelAbstractions backend (GPU arrays,

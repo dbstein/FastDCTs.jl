@@ -7,31 +7,16 @@
 # below). In one session on an Apple M3 Max, for 10³ to 10⁵ segments of SVector{3, Float32}
 # with N from 32 to 256, calls took 0.56–0.79 of the time they took through FFTL.
 #
-# Each other class has an N × (M·S) matrix in a scratch
-# buffer (S segments of that class, M floats per value): column (s-1)·M + m holds float m of the
-# values (or coefficients) of the class's s-th segment, so that FFTL's DCTs run along contiguous
-# columns. (In the transposed layout, rows (s-1)·M + m and DCTs along dimension 2, FFTL's DCT of
-# N = 256 for 25,000 segments of SVector{3, Float32} took 2–4× longer on an Apple M3 Max, by a
-# factor that changed with the number of rows.) A call:
-# 1. gather: one kernel copies every segment from the source into its class's matrix (inverse
-#    kinds: the coefficients scaled, the missing ones as zero);
-# 2. one FFTL DCT per class, into a second scratch buffer of the same layout (forward kinds:
-#    REDFT10, a DCT-II; inverse kinds: REDFT01, a DCT-III);
-# 3. scatter: one kernel copies the results into the destination (forward kinds: the first n
-#    modes, scaled).
-# The ordering's signs ((-1)^k for coefficient k with :increasing points) go into the scaling.
-#
-# Gather and scatter transpose each segment: in the source its floats go value after value (the
-# M floats of a value together), in the matrix column after column (float m of every value
-# together). Each workgroup moves one tile, TS segments × TJ values, through local memory, so
-# that it reads and writes contiguous runs of floats on both sides: M·TJ floats of each segment
-# in the source, TJ floats of each of the tile's M·TS columns in the matrix. The work per float is
-# small enough to matter in Float32: each item does all its loads before its stores, in unrolled
-# code, with its index arithmetic in the class table's integer type (Int32 when it fits). With
-# the transposed layout (above), measured on an H100: without tiles the writes on one side came
-# in pieces of M floats, 12 bytes for SVector{3, Float32}, and ran at about half of copy speed;
-# the tiles alone were no faster than no tiles; with the other changes the gather and scatter
-# took a quarter less time than without tiles.
+# Each other class goes through FFTL's real DCT (REDFT10, a DCT-II, for forward kinds; REDFT01,
+# a DCT-III, for inverse kinds), reading the source and writing the destination in place: FFTL
+# indexes its arrays linearly, and the arrays it gets (_SegmentArray) map its indices to the
+# class's segments, with the scaling, the ordering's signs ((-1)^k for coefficient k with
+# :increasing points), the zeros past the n coefficients of inverse kinds and the truncation to
+# n coefficients of forward kinds. For even N whose N/2 has only small prime factors, FFTL does
+# the whole DCT in one kernel (Makhoul's permutation, a complex FFT of N/2 and the
+# post-processing), so that the class takes one pass through memory, as the one-pass kernel's
+# classes do. (On CUDA, FFTL compiles its kernels for arrays of other types than CuArray from
+# the branch array-hooks of github.com/dbstein/FFTL.jl on, which is not yet in a release.)
 module FastDCTsFFTLExt
 
 using FastDCTs: FastDCTs, Segments, GPUBatchedDCTPlan, ValuesToCoefficients, CoefficientsToValues,
@@ -40,33 +25,22 @@ using FastDCTs: FastDCTs, Segments, GPUBatchedDCTPlan, ValuesToCoefficients, Coe
 import FFTL
 import KernelAbstractions as KA
 using KernelAbstractions: @kernel, @index, @Const, @localmem, @synchronize
+import Adapt
 using GPUArraysCore: AbstractGPUArray, AbstractGPUVector
 using LinearAlgebra: LinearAlgebra, mul!
 
 FastDCTs._backend(X::AbstractGPUArray) = KA.get_backend(X)
 
-# Rows of the class table (one column per class). Ends are cumulative over the classes, so
-# class c has tiles end[c-1]:end[c]-1 (0-based).
-const GATHER_END = 1    # gather tiles: ⌈S/TS⌉·⌈N/TJ⌉
-const SCATTER_END = 2   # scatter tiles: ⌈S/TS⌉·⌈n/TJ⌉ (forward kinds) or ⌈S/TS⌉·⌈N/TJ⌉ (inverse)
-const BASE = 3          # where the class's matrix starts in the scratch buffers (0-based)
-const FIRST = 4         # the class's first segment in the segment table (0-based)
-const SIZE_N = 5        # N
-const SIZE_n = 6        # n
-const COUNT = 7         # S, its number of segments
-const ONEPASS_END = 8   # one-pass tiles (classes whose N is a power of two): ⌈S/G⌉, G per tile
+# Rows of the class table of the one-pass kernel (one column per class). Ends are cumulative
+# over the classes, so class c has tiles end[c-1]:end[c]-1 (0-based).
+const FIRST = 1         # the class's first segment in the segment table (0-based)
+const SIZE_N = 2        # N
+const SIZE_n = 3        # n
+const COUNT = 4         # S, its number of segments
+const ONEPASS_END = 5   # one-pass tiles (classes whose N is a power of two): ⌈S/G⌉, G per tile
 
-# Work-items per workgroup of the gather and scatter
+# Work-items per workgroup of the one-pass kernel
 const GROUP = 256
-
-# A tile of the gather and scatter: TS segments × TJ values, about 2048 floats: 32 values
-# (fewer for values of more than 64 floats) and as many segments as fit. Its segments are runs
-# of M·TJ floats in the source or destination, its M·TS columns in the class's matrix runs of TJ
-# floats (for SVector{3}: 96 and 32). Smaller tiles were slower, in Float32 especially.
-function _tile_shape(M::Int)
-    TJ = clamp(fld(2048, M), 1, 32)
-    return (max(1, fld(2048, M * TJ)), TJ)
-end
 
 # local memory for one tile, on every GPU backend (Metal has 32 KiB)
 const LOCAL_BYTES = 32768
@@ -85,21 +59,29 @@ const ONEPASS_BYTES = 6144
 # The most floats an item of the one-pass kernel loads before storing them (see _onepass_load!)
 const LOAD_CHUNK = 8
 
-struct Execution{I, R, A, X, P, W, C}
-    classes::I            # device, 8 × classes: the rows above
+# A class that goes through FFTL: its segments' starts in the source and in the destination
+# (device, 0-based elements, S of them: the live ones, then the padding, see _padded), and
+# FFTL's DCT of its array (see _SegmentArray)
+struct FFTLClass{I, T, P}
+    N::Int
+    n::Int
+    S::Int                # segments, padding included
+    live::Int             # segments without the padding
+    in_starts::I
+    out_starts::I
+    scales::NTuple{2, T}  # of coefficient 0 and of the others
+    fft::P
+end
+
+struct Execution{I, R, W, C, F}
+    classes::I            # device, 5 × classes: the rows above
     members::I            # device, 2 × segments, by class: where their inputs and outputs start
                           # (0-based elements of the source and destination)
     scales::R             # device, 2 × classes: the scale of coefficient 0, and of the others
-    gather_tiles::Int
-    scatter_tiles::Int
-    input::A              # device scratch: the gathered inputs of the classes that use FFTL
-    output::A             # device scratch: their DCTs
-    inputs::Vector{X}     # per class that uses FFTL: its N × (M·S) matrix in `input`
-    outputs::Vector{X}    # and in `output`
-    ffts::Vector{P}       # per class that uses FFTL: its DCT along dimension 1
     onepass_tiles::Int
     twiddles::W           # device: e^{-iπj/2Nmax}, j < 2Nmax, Nmax the largest one-pass N
     onepass_tile::C       # Val(CAP)
+    fftl::Vector{F}       # the classes that go through FFTL
 end
 
 # The scales of coefficient 0 and of the others, between the coefficients and FFTL's DCTs:
@@ -118,14 +100,11 @@ FastDCTs._gpu_batched_plan(::KA.CPU, ::Type{K}, ::Type{T}, ::Val{M}, s::Segments
 
 function FastDCTs._gpu_batched_plan(backend::KA.Backend, ::Type{K}, ::Type{T}, ::Val{M}, s::Segments,
                                     ordering::Symbol; onepass::Bool = true) where {K, T, M}
-    forward = K <: ForwardKind
-    TS, TJ = _tile_shape(M)
-    M * TS * TJ * sizeof(T) <= LOCAL_BYTES ||
-        throw(ArgumentError("values of $M $T are too wide for batches on GPUs (at most $(LOCAL_BYTES ÷ sizeof(T)) floats)"))
-    in_starts = forward ? s.value_starts : s.coefficient_starts
-    out_starts = forward ? s.coefficient_starts : s.value_starts
+    in_starts = K <: ForwardKind ? s.value_starts : s.coefficient_starts
+    out_starts = K <: ForwardKind ? s.coefficient_starts : s.value_starts
     sizes = sort!(unique!(collect(zip(s.N, s.n))))
     in_one_pass = [onepass && _onepass(N, M, T) for (N, _) in sizes]
+    all(in_one_pass) || _check_fftl(backend)
     Nmax = maximum((N for ((N, _), o) in zip(sizes, in_one_pass) if o); init = 1)
     CAP = max(fld(ONEPASS_BYTES, sizeof(T)), M * Nmax)
     class_of = Dict(size => c for (c, size) in enumerate(sizes))
@@ -134,44 +113,54 @@ function FastDCTs._gpu_batched_plan(backend::KA.Backend, ::Type{K}, ::Type{T}, :
         push!(members[class_of[(s.N[f], s.n[f])]], f)
     end
 
-    classes = zeros(Int, 8, length(sizes))
+    classes = zeros(Int, 5, length(sizes))
     table = zeros(Int, 2, length(s))
     scales = zeros(T, 2, length(sizes))
-    gather_end = scatter_end = onepass_end = base = first = 0
+    onepass_end = first = 0
     for (c, (N, n)) in enumerate(sizes)
         S = length(members[c])
-        if in_one_pass[c]
-            onepass_end += cld(S, fld(CAP, M * N))
-        else
-            gather_end += cld(S, TS) * cld(N, TJ)
-            scatter_end += cld(S, TS) * cld(forward ? n : N, TJ)
-        end
-        classes[:, c] .= (gather_end, scatter_end, base, first, N, n, S, onepass_end)
+        in_one_pass[c] && (onepass_end += cld(S, fld(CAP, M * N)))
+        classes[:, c] .= (first, N, n, S, onepass_end)
         for (i, f) in enumerate(members[c])
             table[:, first + i] .= (in_starts[f] - 1, out_starts[f] - 1)
         end
         scales[:, c] .= _scales(K, N)
-        in_one_pass[c] || (base += M * S * N)
         first += S
     end
-    # 32-bit indices when every index into the arrays fits (faster on GPUs)
-    bound = max(base, M * (maximum(table; init = 0) + maximum(s.N; init = 0)))
+    # 32-bit indices when every index fits: into the arrays, and into the arrays FFTL transforms
+    fftl = findall(!, in_one_pass)
+    bound = max(M * (maximum(table; init = 0) + maximum(s.N; init = 0)),
+                maximum((M * sizes[c][1] * _padded(classes[COUNT, c]) for c in fftl); init = 0))
     I = bound < typemax(Int32) ? Int32 : Int64
 
-    input = KA.zeros(backend, T, base)
-    output = KA.zeros(backend, T, base)
-    matrix(buffer, c) = (S = classes[COUNT, c]; N = classes[SIZE_N, c]; b = classes[BASE, c];
-                         reshape(view(buffer, b+1:b+M*S*N), N, M * S))
-    fftl = findall(!, in_one_pass)
-    inputs = [matrix(input, c) for c in fftl]
-    outputs = [matrix(output, c) for c in fftl]
-    ffts = [FFTL.plan_ka_r2r(backend, T, size(X), (_fftl_kind(K),); region = 1:1) for X in inputs]
+    strided = _strided(M)
+    fftl_classes = map(fftl) do c
+        (N, n), live = sizes[c], classes[COUNT, c]
+        S = _padded(live)
+        own = table[:, classes[FIRST, c]+1:classes[FIRST, c]+live]
+        # (the padding reads the first segment and writes nothing)
+        ins = I[own[1, :]; fill(own[1, 1], S - live)]
+        outs = I[own[2, :]; zeros(I, S - live)]
+        fft = FFTL.plan_ka_r2r(backend, T, strided ? (M, N, S) : (N, M * S), (_fftl_kind(K),);
+                               region = strided ? (2:2) : (1:1))
+        FFTLClass(N, n, S, live, _to_device(backend, ins), _to_device(backend, outs), T.(_scales(K, N)), fft)
+    end
     twiddles = [Complex{T}(cispi(-j / (2Nmax))) for j in 0:2Nmax-1]
     exec = Execution(_to_device(backend, I.(classes)), _to_device(backend, I.(table)),
-                     _to_device(backend, scales), gather_end, scatter_end, input, output,
-                     inputs, outputs, ffts, onepass_end, _to_device(backend, twiddles), Val(CAP))
+                     _to_device(backend, scales), onepass_end, _to_device(backend, twiddles), Val(CAP),
+                     fftl_classes)
     return GPUBatchedDCTPlan{K, T, M, typeof(backend), typeof(exec)}(
         s, sortperm(out_starts), ordering, backend, exec)
+end
+
+# FFTL compiles its CUDA kernels for the plan's CuArrays; for other array types (as
+# _SegmentArray) from the branch array-hooks of github.com/dbstein/FFTL.jl on.
+function _check_fftl(backend)
+    nameof(typeof(backend)) === :CUDABackend || return nothing
+    isdefined(Base.get_extension(FFTL, :FFTLKernelAbstractionsExt), :other_kernel) ||
+        throw(ArgumentError("batched transforms on CUDA GPUs need FFTL's kernels for other array types: " *
+                            "FFTL from the branch array-hooks of https://github.com/dbstein/FFTL.jl"))
+    return nothing
 end
 
 function _to_device(backend, A::Array)
@@ -199,17 +188,10 @@ function LinearAlgebra.mul!(Y::AbstractVector, p::GPUBatchedDCTPlan{K, T, M}, X:
                                     e.twiddles, Val(M), e.onepass_tile, Val(K <: ForwardKind), flip,
                                     I(M ÷ rx), I(M ÷ ry); ndrange = GROUP * e.onepass_tiles)
     end
-    e.gather_tiles == 0 && return Y
-    TS, TJ = _tile_shape(M)
-    _gather!(p.backend, GROUP)(e.input, reinterpret(T, X), e.classes, e.members, e.scales,
-                               Val(M), Val(TS), Val(TJ), Val(K <: InverseKind), flip, I(M ÷ rx);
-                               ndrange = GROUP * e.gather_tiles)
-    for c in eachindex(e.ffts)
-        mul!(e.outputs[c], e.ffts[c], e.inputs[c])
+    for c in e.fftl
+        _fftl!(reinterpret(T, Y), reinterpret(T, X), c, K, Val(M), Val(c.N), Val(_strided(M)), flip,
+               M ÷ rx, M ÷ ry)
     end
-    _scatter!(p.backend, GROUP)(reinterpret(T, Y), e.output, e.classes, e.members, e.scales,
-                                Val(M), Val(TS), Val(TJ), Val(K <: ForwardKind), flip, I(M ÷ ry);
-                                ndrange = GROUP * e.scatter_tiles)
     return Y
 end
 
@@ -231,138 +213,117 @@ end
     return c, g - start
 end
 
-@inline _scale(scales, c, k, flip::Bool) =
-    @inbounds (k == 0 ? scales[1, c] : scales[2, c]) * ifelse(flip & isodd(k), -1, 1)
 
-# The tile of workgroup `group` (0-based) of the gather or scatter: its class c, the class's N,
-# n and S, the tile's first segment s0 and first value j0 (0-based), and its numbers of
-# segments and of values. The class's matrix has `wide ? N : n` values to cover.
-@inline function _tile(classes, which::Int, group, ::Val{TS}, ::Val{TJ}, wide::Bool) where {TS, TJ}
-    I = eltype(classes)
-    c, t = _class_of(classes, which, group % I)
-    @inbounds N, n, S = classes[SIZE_N, c], classes[SIZE_n, c], classes[COUNT, c]
-    width = wide ? N : n
-    blocks = cld(width, I(TJ))
-    s0, j0 = (t ÷ blocks) * I(TS), (t % blocks) * I(TJ)
-    return c, N, n, S, s0, j0, min(I(TS), S - s0), min(I(TJ), width - j0)
+################################################################################
+# FFTL: the other classes
+
+# The array FFTL transforms for a class (S segments, padding included, of N values of M floats):
+# - plain layout: N × (M·S), the DCTs along dimension 1. Line l = s·M + m (0-based) is float m
+#   of the values of segment s, its element j at index l·N + j.
+# - strided layout: M × N × S, the DCTs along dimension 2. Float m of value j of segment s is at
+#   index m + M·j + M·N·s, M·j + m past the segment's start, where the segment keeps it.
+# FFTL reads a line of the plain layout element by element, so that neighbouring threads read
+# floats M apart. In the strided layout they read neighbouring floats, but FFTL's workgroups
+# take one segment each (their lines divide M). The strided layout's time over the plain one's
+# for 10⁵ segments, N from 32 to 256 or from 48 to 224, on an RTX A6000: Float32 1.4 (M = 2),
+# 1.05–1.2 (M = 3), 0.9–1.0 (M = 4), 0.4 (M = 15); Float64 1.8–3.4 (M = 2 to 4) and 0.9–1.0
+# (M = 15), where the A6000's Float64 arithmetic is the limit. On an H100: Float32 1.0–1.15
+# (M = 3) and 0.4 (M = 15), Float64 0.9 (M = 3) and 0.4 (M = 15).
+_strided(M) = M >= 4
+
+# A class's segment count, padded: FFTL compiles its kernels for each array size, and takes the
+# lines of a workgroup as a divisor of the number of lines (a small one if that number has a
+# large prime factor). The next multiple of the largest power of two ≤ S/8: at most 1/8 more.
+_padded(S) = S < 16 ? S : (q = prevpow(2, S ÷ 8); cld(S, q) * q)
+
+# A class's array for FFTL, over the source (W = :read) or the destination (W = :write), in the
+# strided layout (ST) or the plain one. Reading, elements j ≥ n are zero; writing, only the
+# elements j < n of the live segments go out (segments from `live` on are the padding, whose
+# starts are the first segment's in the source). With SC, the elements are multiplied by the
+# scale of coefficient j (sc0 for j = 0, else sc1, negated for odd j with flip).
+struct _SegmentArray{W, T, N, M, ST, SC, J, D, I, R} <: AbstractArray{T, R}
+    data::D             # the source or destination, as floats
+    starts::I           # per segment: where it starts, in elements of the source or destination (0-based)
+    E::J                # floats per element
+    S::J                # segments, padding included
+    live::J
+    n::J
+    sc0::T
+    sc1::T
+    flip::Bool
 end
 
-# In local memory a tile is an (M·TS) × TJ matrix: float m of value jl of the tile's sl-th
-# segment at sl·M + m + M·TS·jl (0-based); its row sl·M + m is a run of TJ floats of the class's
-# matrix, in column (s0 + sl)·M + m. Each phase below is
-# done by the GROUP work-items of a workgroup, item `item` (0-based) taking the tile's floats
-# item, item + GROUP, …; the phases recompute the tile from `group`, so nothing but the tile
-# lives across @synchronize.
+_SegmentArray{W, T, N, M, ST, SC}(data::D, starts::I, E::J, S::J, live::J, n::J, sc0, sc1,
+                                  flip::Bool) where {W, T, N, M, ST, SC, J, D, I} =
+    _SegmentArray{W, T, N, M, ST, SC, J, D, I, ST ? 3 : 2}(data, starts, E, S, live, n, T(sc0), T(sc1), flip)
 
-# Gather, phase 1: the tile's segments from the source, M·TJ contiguous floats each (the
-# values the source has: n for inverse kinds). All of an item's loads come before its stores,
-# so that many loads are in flight at once.
-@inline function _gather_read!(tile, x, classes, members, ::Val{M}, ts::Val{TS}, tj::Val{TJ},
-                               ::Val{inverse}, E, group, item) where {M, TS, TJ, inverse}
-    I = eltype(classes)
-    c, N, n, S, s0, j0, ns, nj = _tile(classes, GATHER_END, group, ts, tj, true)
-    nr = clamp((inverse ? n : N) - j0, zero(I), nj)
-    @inbounds first = classes[FIRST, c] + s0 + one(I)
-    it = item % I
-    v = ntuple(@inline(k -> begin
-        sl, q = divrem(it + I((k - 1) * GROUP), I(M * TJ))
-        @inbounds sl < ns && q < I(M) * nr ?
-            x[members[1, first + sl] * E + j0 * I(M) + q + one(I)] : zero(eltype(tile))
-    end), Val(cld(M * TS * TJ, GROUP)))
-    ntuple(@inline(k -> begin
-        sl, q = divrem(it + I((k - 1) * GROUP), I(M * TJ))
-        if sl < ns && q < I(M) * nr
-            jl, m = divrem(q, I(M))
-            @inbounds tile[sl * I(M) + m + I(M * TS) * jl + one(I)] = v[k]
-        end
-        nothing
-    end), Val(cld(M * TS * TJ, GROUP)))
+Base.size(A::_SegmentArray{W, T, N, M, false}) where {W, T, N, M} = (N, M * Int(A.S))
+Base.size(A::_SegmentArray{W, T, N, M, true}) where {W, T, N, M} = (M, N, Int(A.S))
+Base.IndexStyle(::Type{<:_SegmentArray}) = IndexLinear()
+
+_rewrap(A::_SegmentArray{W, T, N, M, ST, SC}, data, starts) where {W, T, N, M, ST, SC} =
+    _SegmentArray{W, T, N, M, ST, SC}(data, starts, A.E, A.S, A.live, A.n, A.sc0, A.sc1, A.flip)
+Adapt.adapt_structure(to, A::_SegmentArray) = _rewrap(A, Adapt.adapt(to, A.data), Adapt.adapt(to, A.starts))
+# (FFTL's CUDA kernels read their source through Base.Experimental.Const)
+Base.Experimental.Const(A::_SegmentArray{:read}) =
+    _rewrap(A, Base.Experimental.Const(A.data), Base.Experimental.Const(A.starts))
+
+# The segment s, value j and the float's place r in the segment (0-based) of linear index i
+@inline function _locate(A::_SegmentArray{W, T, N, M, false}, i) where {W, T, N, M}
+    U = unsigned(typeof(A.S))
+    i0 = (i - one(i)) % U
+    l = i0 ÷ U(N)
+    j = i0 - l * U(N)
+    s = l ÷ U(M)
+    return s, j, U(M) * j + (l - s * U(M))
+end
+@inline function _locate(A::_SegmentArray{W, T, N, M, true}, i) where {W, T, N, M}
+    U = unsigned(typeof(A.S))
+    i0 = (i - one(i)) % U
+    s = i0 ÷ U(M * N)
+    r = i0 - s * U(M * N)
+    return s, r ÷ U(M), r
+end
+
+# where that float is in the source or destination (1-based)
+@inline _float_index(A::_SegmentArray, s, r) =
+    (@inbounds A.starts[s + one(s)]) * A.E + r % typeof(A.E) + one(A.E)
+
+@inline _scaled(A::_SegmentArray{W, T, N, M, ST, true}, v, j) where {W, T, N, M, ST} =
+    v * _coefficient_scale(A.sc0, A.sc1, j, A.flip)
+@inline _scaled(A::_SegmentArray{W, T, N, M, ST, false}, v, j) where {W, T, N, M, ST} = v
+
+@inline function Base.getindex(A::_SegmentArray{:read, T}, i::Integer) where T
+    s, j, r = _locate(A, i)
+    j < A.n % typeof(j) || return zero(T)
+    return _scaled(A, @inbounds(A.data[_float_index(A, s, r)]), j)
+end
+Base.getindex(::_SegmentArray{:write}, ::Integer) =
+    throw(ArgumentError("the destination FFTL writes for a batched transform can't be read"))
+
+@inline function Base.setindex!(A::_SegmentArray{:write}, v, i::Integer)
+    s, j, r = _locate(A, i)
+    if (j < A.n % typeof(j)) & (s < A.live % typeof(s))
+        @inbounds A.data[_float_index(A, s, r)] = _scaled(A, v, j)
+    end
+    return A
+end
+
+# Class c's DCT, FFTL reading the source x and writing the destination y (both as floats, Ex
+# and Ey floats per element)
+function _fftl!(y, x, c::FFTLClass{I, T}, ::Type{K}, ::Val{M}, ::Val{N}, ::Val{ST}, flip::Bool,
+                Ex, Ey) where {I, T, K, M, N, ST}
+    J = eltype(I)
+    S, live = J(c.S), J(c.live)
+    if K <: ForwardKind      # the values in; the first n coefficients out, scaled
+        X = _SegmentArray{:read, T, N, M, ST, false}(x, c.in_starts, J(Ex), S, live, J(N), 1, 1, false)
+        Y = _SegmentArray{:write, T, N, M, ST, true}(y, c.out_starts, J(Ey), S, live, J(c.n), c.scales..., flip)
+    else                     # the n coefficients in, scaled; the values out
+        X = _SegmentArray{:read, T, N, M, ST, true}(x, c.in_starts, J(Ex), S, live, J(c.n), c.scales..., flip)
+        Y = _SegmentArray{:write, T, N, M, ST, false}(y, c.out_starts, J(Ey), S, live, J(N), 1, 1, false)
+    end
+    mul!(Y, c.fft, X)
     return nothing
-end
-
-# Gather, phase 2: the tile into the class's matrix, M·TS runs of TJ contiguous floats
-# (inverse kinds: scaled, and zero past the n coefficients).
-@inline function _gather_write!(buffer, tile, classes, scales, ::Val{M}, ts::Val{TS}, tj::Val{TJ},
-                                ::Val{inverse}, flip::Bool, group, item) where {M, TS, TJ, inverse}
-    I = eltype(classes)
-    c, N, n, S, s0, j0, ns, nj = _tile(classes, GATHER_END, group, ts, tj, true)
-    nr = clamp((inverse ? n : N) - j0, zero(I), nj)
-    @inbounds base = classes[BASE, c] + s0 * I(M) * N + j0 + one(I)
-    it = item % I
-    ntuple(@inline(k -> begin
-        r, jl = divrem(it + I((k - 1) * GROUP), I(TJ))
-        if r < I(M) * ns && jl < nj
-            v = jl < nr ? (@inbounds tile[r + I(M * TS) * jl + one(I)]) : zero(eltype(buffer))
-            if inverse
-                v *= _scale(scales, c, j0 + jl, flip)
-            end
-            @inbounds buffer[base + r * N + jl] = v
-        end
-        nothing
-    end), Val(cld(M * TS * TJ, GROUP)))
-    return nothing
-end
-
-# Scatter, phase 1: the tile from the class's matrix, M·TS runs of TJ contiguous floats
-# (forward kinds: of the first n coefficients, scaled). Loads first, as in the gather.
-@inline function _scatter_read!(tile, buffer, classes, scales, ::Val{M}, ts::Val{TS}, tj::Val{TJ},
-                                ::Val{forward}, flip::Bool, group, item) where {M, TS, TJ, forward}
-    I = eltype(classes)
-    c, N, n, S, s0, k0, ns, nk = _tile(classes, SCATTER_END, group, ts, tj, !forward)
-    @inbounds base = classes[BASE, c] + s0 * I(M) * N + k0 + one(I)
-    it = item % I
-    v = ntuple(@inline(i -> begin
-        r, kl = divrem(it + I((i - 1) * GROUP), I(TJ))
-        @inbounds r < I(M) * ns && kl < nk ? buffer[base + r * N + kl] : zero(eltype(tile))
-    end), Val(cld(M * TS * TJ, GROUP)))
-    ntuple(@inline(i -> begin
-        r, kl = divrem(it + I((i - 1) * GROUP), I(TJ))
-        if r < I(M) * ns && kl < nk
-            @inbounds tile[r + I(M * TS) * kl + one(I)] =
-                forward ? v[i] * _scale(scales, c, k0 + kl, flip) : v[i]
-        end
-        nothing
-    end), Val(cld(M * TS * TJ, GROUP)))
-    return nothing
-end
-
-# Scatter, phase 2: the tile's segments into the destination, M·TJ contiguous floats each.
-@inline function _scatter_write!(y, tile, classes, members, ::Val{M}, ts::Val{TS}, tj::Val{TJ},
-                                 ::Val{forward}, E, group, item) where {M, TS, TJ, forward}
-    I = eltype(classes)
-    c, N, n, S, s0, k0, ns, nk = _tile(classes, SCATTER_END, group, ts, tj, !forward)
-    @inbounds first = classes[FIRST, c] + s0 + one(I)
-    it = item % I
-    ntuple(@inline(i -> begin
-        sl, q = divrem(it + I((i - 1) * GROUP), I(M * TJ))
-        if sl < ns && q < I(M) * nk
-            kl, m = divrem(q, I(M))
-            @inbounds y[members[2, first + sl] * E + k0 * I(M) + q + one(I)] =
-                tile[sl * I(M) + m + I(M * TS) * kl + one(I)]
-        end
-        nothing
-    end), Val(cld(M * TS * TJ, GROUP)))
-    return nothing
-end
-
-@kernel function _gather!(buffer, @Const(x), @Const(classes), @Const(members), @Const(scales),
-                          m::Val{M}, ts::Val{TS}, tj::Val{TJ}, inverse::Val, flip::Bool, E) where {M, TS, TJ}
-    tile = @localmem eltype(buffer) (M * TS * TJ,)
-    _gather_read!(tile, x, classes, members, m, ts, tj, inverse, E,
-                  @index(Group, Linear) - 1, @index(Local, Linear) - 1)
-    @synchronize
-    _gather_write!(buffer, tile, classes, scales, m, ts, tj, inverse, flip,
-                   @index(Group, Linear) - 1, @index(Local, Linear) - 1)
-end
-
-@kernel function _scatter!(y, @Const(buffer), @Const(classes), @Const(members), @Const(scales),
-                           m::Val{M}, ts::Val{TS}, tj::Val{TJ}, forward::Val, flip::Bool, E) where {M, TS, TJ}
-    tile = @localmem eltype(y) (M * TS * TJ,)
-    _scatter_read!(tile, buffer, classes, scales, m, ts, tj, forward, flip,
-                   @index(Group, Linear) - 1, @index(Local, Linear) - 1)
-    @synchronize
-    _scatter_write!(y, tile, classes, members, m, ts, tj, forward, E,
-                    @index(Group, Linear) - 1, @index(Local, Linear) - 1)
 end
 
 ################################################################################

@@ -75,19 +75,25 @@ p = plan_chebyshev_transform(Xd, s)                # a GPUBatchedDCTPlan
 mul!(ud, p, Xd)                                    # queued on the task's stream
 ```
 
-- The results agree with the CPU's to rounding. Calls are asynchronous, and a plan holds
-  scratch memory on the device: don't run one plan from two tasks at once.
+- The results agree with the CPU's to rounding. Calls are asynchronous, and FFTL's plans for
+  some sizes hold scratch memory on the device: don't run one plan from two tasks at once.
 - Sizes N that are powers of two, from 4 up (to segments of a little under 32 KiB), are
-  transformed in one kernel, in the GPU's local memory. For the other sizes each call launches
-  a kernel that gathers the segments, one FFTL DCT per size (N, n) and a kernel that scatters
-  the results; see [Benchmarks](#benchmarks) for timings. Queueing a call costs the CPU
-  10–35 µs, so small batches (below about 50 segments) are faster on the CPU.
-- FFTL compiles kernels for each shape it transforms: the first GPU plan and call in a
-  session take about 25 s, and each new combination of a size (N, n) and its number of
-  segments 0.3–1 s, mostly on its first call. Plans for a batch whose numbers of segments
-  keep changing pay this again for each new combination. Powers of two don't use FFTL: their
-  kernel compiles once for each value type and kind (on an M3 Max, 8 s for the first plan and
-  call in a session, and 0.4 s for its inverse).
+  transformed in one kernel, in the GPU's local memory. The other sizes go through FFTL's real
+  DCTs, one per size (N, n), which read the segments and write the results in place: for even
+  N whose N/2 has only small prime factors, in one kernel; see [Benchmarks](#benchmarks) for
+  timings. Queueing a call costs the CPU 10–35 µs, so small batches (below about 50 segments)
+  are faster on the CPU.
+- On CUDA GPUs, sizes through FFTL need FFTL from the branch `array-hooks` of
+  [github.com/dbstein/FFTL.jl](https://github.com/dbstein/FFTL.jl) until it is in a release:
+  its CUDA kernels then compile for the arrays that map FFTL's DCTs to the segments. Other
+  GPUs work with FFTL's release.
+- FFTL compiles kernels for each shape it transforms. On an RTX A6000 the first GPU plan and
+  call in a session took 13.5 s, and each new combination of a size (N, n) and its number of
+  segments about 1.4 s (0.5 s to plan, 0.9 s on its first call). Numbers of segments are
+  rounded up (by at most 1/8), so that a batch whose numbers of segments change a little
+  compiles again only when one crosses a step. Powers of two don't use FFTL: their kernel
+  compiles once for each value type and kind (on an M3 Max, 8 s for the first plan and call in
+  a session, and 0.4 s for its inverse).
 
 ## Saving
 
@@ -106,8 +112,9 @@ julia --project=benchmark -e 'using Pkg; Pkg.instantiate()'
 julia --project=benchmark -t <cores> benchmark/run.jl        # add `gpu` for the GPU only
 ```
 
-The benchmark environment takes FFTL from its main branch (commit 648bc38: 0.3.5 and fixes since)
-until its next release.
+The benchmark environment takes FFTL from the branch `array-hooks` of
+[github.com/dbstein/FFTL.jl](https://github.com/dbstein/FFTL.jl) (commit 77f0dc1: FFTL's main
+branch after 0.3.5, and CUDA kernels for other array types), until that is in a release.
 
 **One vector, one thread.** FFTW's own DCT-II (`REDFT10`, also planned with `FFTW.MEASURE`)
 of the same `Float64` vector is shown for comparison; it is the bare transform, without the

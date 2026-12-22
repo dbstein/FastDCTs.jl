@@ -121,10 +121,10 @@ function check(a, b, ::Type{T}, message) where T
     error < 1e-4 || @warn message T error
 end
 
-# On the GPU, for N that are powers of two: the one-pass kernel against FFTL's path (a kernel
-# that gathers the segments into one N × (M·S) matrix per size, FFTL's real DCTs of the
-# matrices, and a kernel that scatters the results), and against FFTL's DCTs alone, as if the
-# values were already in its layout. The same batches as the tables'.
+# On the GPU, for N that are powers of two: the one-pass kernel against FFTL's path (FFTL's
+# real DCTs reading and writing the segments in place, one per size), and against FFTL's DCTs
+# of plain arrays of the same sizes, as if the values were already in FFTL's layout. The same
+# batches as the tables'.
 function onepass_vs_fftl(sizes; fibers = 10^5)
     println("| values | one pass | through FFTL | FFTL's DCTs alone | one pass vs through FFTL |")
     println("|:---|---:|---:|---:|---:|")
@@ -139,16 +139,16 @@ function onepass_vs_fftl(sizes; fibers = 10^5)
         CUDA.@sync mul!(Cd, q, Xd)                            # (compiles)
         CUDA.@sync mul!(Cf, r, Xd)
         check(Cd, Cf, T, "the one-pass kernel and FFTL differ")
-        e = r.exec
-        fftl_dcts() = CUDA.@sync for c in eachindex(e.ffts)
-            mul!(e.outputs[c], e.ffts[c], e.inputs[c])
+        plain = [(CUDA.rand(F, size(c.fft)), CUDA.zeros(F, size(c.fft)), c.fft) for c in r.exec.fftl]
+        fftl_dcts() = CUDA.@sync for (a, b, fft) in plain
+            mul!(b, fft, a)
         end
         t1 = seconds(@be CUDA.@sync(mul!($Cd, $q, $Xd)) seconds = 1)
         t2 = seconds(@be CUDA.@sync(mul!($Cf, $r, $Xd)) seconds = 1)
         t3 = seconds(@be fftl_dcts() seconds = 1)
         println("| `", typename(V), "` | ", timestr(t1), " | ", timestr(t2), " | ", timestr(t3), " | ",
                 Printf.format(Printf.Format("%.1f"), t2 / t1), "× |")
-        Xd = Cd = Cf = q = r = e = nothing
+        Xd = Cd = Cf = q = r = plain = nothing
         GC.gc(); CUDA.reclaim()
     end
 end

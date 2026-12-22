@@ -67,7 +67,7 @@ function test_gpu_batches(AT; floats = (Float64, Float32), thorough = true)
             s, Lx, Lc = random_segments([(1024, 700), (8, 5)])
             X, C = myrand(V, Lx), myrand(V, Lc)
             q = plan_chebyshev_transform(V, s; backend)
-            @test (q.exec.gather_tiles > 0) == (sizeof(V) * 1024 > 32768)
+            @test !isempty(q.exec.fftl) == (sizeof(V) * 1024 > 32768)
             Cd = AT(C)
             mul!(Cd, q, AT(X))
             @test relative_error(Array(Cd), mul!(copy(C), plan_chebyshev_transform(V, s; ntasks = 1), X)) < tol
