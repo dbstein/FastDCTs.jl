@@ -145,7 +145,7 @@ mul!(ud, p, Xd)                                    # queued on the task's stream
 - **`onepass = true`:** sends the power-of-two sizes through a kernel of this package's own,
   all of them in one launch. It pays for small batches of several sizes, where FFTL's launch
   per size dominates. For 10² segments it was 1.1–2.2× faster on NVIDIA GPUs, and for up to
-  10³ segments of `SVector{3, Float32}` values 1.8–3.2× faster on an Apple M3 Max. For large
+  10³ segments of `SVector{3, Float32}` values 1.4–3.3× faster on an Apple M3 Max. For large
   batches, FFTL (the default) is about as fast or faster.
 
 ## Performance

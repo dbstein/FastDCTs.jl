@@ -20,8 +20,9 @@
 # class in the same launch. FFTL takes a launch per class, and on Metal (Metal.jl 1.13) a task's
 # launches run one after another, so for small batches in several sizes the one kernel is
 # faster: on an Apple M3 Max, for SVector{3, Float32} values with N from 32 to 256, FFTL took
-# 2.1–3.2 times the one-pass kernel's time for 10² segments and 1.8–2.9 for 10³ (each call
-# synchronized), about the same from 10⁴ on. On CUDA GPUs, where the classes run side by side
+# 1.9–3.3 times the one-pass kernel's time for 10² segments, 1.4–2.9 for 10³, 0.7–1.5 for 10⁴
+# and 1.04–1.12 for 10⁵ (each call synchronized; the ranges are over several runs, as small
+# batches vary from one process to the next). On CUDA GPUs, where the classes run side by side
 # (ext/FastDCTsCUDAExt.jl), the one-pass kernel was 1.1–2.2 times faster for 10² segments (an
 # RTX A6000, an H100 and an RTX PRO 6000), and for larger batches it was faster or slower by the
 # value type and the GPU (on the H100, SVector{3, Float64} 1.2–1.8 times faster from 10³

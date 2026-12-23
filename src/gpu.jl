@@ -29,7 +29,7 @@ plan's backend (or contiguous views of them). Differences from the CPU:
   this package's own instead, all of them in one launch, in the GPU's local memory (if a
   segment's values fit in a little under 32 KiB); the other sizes still go through FFTL. This
   is faster for small batches in several sizes, where FFTL's launch per size dominates: on an
-  Apple M3 Max, for up to 10³ segments of `SVector{3, Float32}` values, 1.8–3.2 times faster;
+  Apple M3 Max, for up to 10³ segments of `SVector{3, Float32}` values, 1.4–3.3 times faster;
   on CUDA GPUs 1.1–2.2 times for 10² segments. For larger batches FFTL is about as fast or
   faster, except for some value types on some GPUs (see the README's benchmarks).
 - `flags` and `ntasks` don't apply; `onepass` applies only on GPUs.

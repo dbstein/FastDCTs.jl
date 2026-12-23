@@ -35,7 +35,9 @@ Metal not yet) are implemented; the rest is a proposal.
   delete the kernel (branch fftl-only). On Metal (Apple M3 Max, Metal.jl 1.13, `Float32`) it
   stayed clearly faster for small batches in several sizes: FFTL took 2.1–3.2× its time with
   10² segments in four sizes and 1.8–2.9× with 10³ (synchronized calls; 2.5–4.2× and 2.8–3.0×
-  back to back), about the same from 10⁴ on. FFTL launches a kernel per size, and Metal.jl runs
+  back to back), about the same from 10⁴ on. (Later runs of the same code, synchronized, varied
+  from one process to the next: 1.9–3.3× with 10², 1.4–2.9× with 10³ and 0.7–1.5× with 10⁴
+  over all of them; see benchmark/README.md.) FFTL launches a kernel per size, and Metal.jl runs
   a task's launches one after another (one command buffer, a serial compute encoder); the
   one-pass kernel does every size in one launch. So the kernel stays, off by default: on Metal
   and on CUDA it pays for small batches in several sizes. A Metal counterpart of the CUDA
