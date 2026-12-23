@@ -27,14 +27,23 @@ Metal not yet) are implemented; the rest is a proposal.
   see Ideas for later.)
 - `Pkg.test()` stays under a minute; the GPU tests on JLArrays (`"gpu"`) and Aqua.jl's checks
   (`"aqua"`) run on request, and in CI.
-- GPUs transform every size with FFTL (2026-12-22). The one-pass kernel for powers of two (about
-  450 lines, with its bank-conflict-free local-memory layout) went: FFTL in place came within
-  1.0–1.6× of it either way on an RTX A6000, an H100 and an RTX PRO 6000 (it stayed faster with
-  few segments, 1.1–2.2× at 10², and in `Float64` on the H100; FFTL was faster for wide values,
-  up to 2.4×), FFTL runs on every GPU, its improvements come for free, and one path is easier
-  to maintain and to optimize. Its measurements are below (Ideas for later), and its code is in
-  the history before this change. Pending: the same comparison on Metal (M3 Max), where the
-  one-pass kernel had been written because FFTL was slow, before FFTL's item hooks.
+- GPUs transform every size with FFTL by default; the one-pass kernel for powers of two is an
+  opt-in, `onepass = true` (2026-12-22). FFTL in place came within 1.0–1.6× of the one-pass
+  kernel either way on an RTX A6000, an H100 and an RTX PRO 6000 (it stayed faster with few
+  segments, 1.1–2.2× at 10², and in `Float64` on the H100; FFTL was faster for wide values, up
+  to 2.4×), FFTL runs on every GPU, and its improvements come for free. The first plan was to
+  delete the kernel (branch fftl-only). On Metal (Apple M3 Max, Metal.jl 1.13, `Float32`) it
+  stayed clearly faster for small batches in several sizes: FFTL took 2.1–3.2× its time with
+  10² segments in four sizes and 1.8–2.9× with 10³ (synchronized calls; 2.5–4.2× and 2.8–3.0×
+  back to back), about the same from 10⁴ on. FFTL launches a kernel per size, and Metal.jl runs
+  a task's launches one after another (one command buffer, a serial compute encoder); the
+  one-pass kernel does every size in one launch. So the kernel stays, off by default: on Metal
+  and on CUDA it pays for small batches in several sizes. A Metal counterpart of the CUDA
+  streams (a command queue per size) was prototyped on the Mac: it brought FFTL to 1.3–1.6× of
+  the one-pass kernel for synchronized small calls, but slowed back-to-back calls and needed
+  Metal.jl internals (its buffer tracking makes queues wait for each other), so it isn't in the
+  package; a concurrent compute encoder would be the natural way, which Metal.jl doesn't
+  offer.
 
 ## What the measurements imply
 
@@ -440,8 +449,9 @@ writes only the first N÷2+1 of its conjugate-symmetric sequence.
 1. Single-fiber CPU plans: kind types, one plan type with `n ≤ N`, generic `V`, `bfft`, internal
    caches, AbstractFFTs interface, JLD2 as an extension. Done.
 2. CPU batches: `Segments`, classes, tasks taking pieces dynamically, JLD2. Done.
-3. GPU batches: gather/scatter kernels and FFTL, as an extension. Done; tested on CUDA and
-   JLArrays, Metal still to run (test/metal).
+3. GPU batches, as an extension: FFTL reading and writing the segments in place for every
+   size, and the one-pass kernel for powers of two as an opt-in. Done; tested on CUDA,
+   JLArrays and Metal (test/metal).
 4. Documentation, CI (Julia 1.10, the minimum, and the latest release). CI (GitHub Actions,
    with the GPU tests on JLArrays and Aqua) done; repository github.com/dbstein/FastDCTs.jl.
 5. JellySim switch-over.

@@ -1,4 +1,4 @@
-# A GPU plan's classes (its sizes, ext/FastDCTsFFTLExt.jl) on CUDA streams of the plan's own:
+# A GPU plan's classes through FFTL (ext/FastDCTsFFTLExt.jl) on CUDA streams of the plan's own:
 # with few segments their kernels are small and short (on an RTX A6000, 5–9 µs for 10³ segments
 # in 4 classes), and one after another they left the GPU idle. Side by side, on an RTX A6000,
 # batches of SVector{3} values in 4 classes (N = 48, 96, 160, 224) took, for 10², 10³ and 10⁴
@@ -15,14 +15,14 @@ struct ClassStreams
     start::CuEvent              # recorded on the task's stream before the classes
 end
 
-FastDCTs._class_streams(::CUDABackend, n::Int) =
-    n < 2 ? nothing :
+FastDCTs._class_streams(::CUDABackend, n::Int, more::Bool) =
+    n + more < 2 ? nothing :
     ClassStreams([CuStream() for _ in 1:n], [CuEvent(CUDA.EVENT_DISABLE_TIMING) for _ in 1:n],
                  CuEvent(CUDA.EVENT_DISABLE_TIMING))
 
 # The classes wait for the work queued before on the task's stream, and the task's stream waits
 # for them: to the task, the call is queued on its stream like any other.
-function FastDCTs._run_classes(f, s::ClassStreams, n::Int)
+function FastDCTs._run_classes(f, g, s::ClassStreams, n::Int)
     task = CUDA.stream()
     CUDA.record(s.start, task)
     for i in 1:n
@@ -30,6 +30,7 @@ function FastDCTs._run_classes(f, s::ClassStreams, n::Int)
         CUDA.stream!(() -> f(i), s.streams[i])
         CUDA.record(s.done[i], s.streams[i])
     end
+    g()
     for i in 1:n
         CUDA.wait(s.done[i], task)
     end

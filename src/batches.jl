@@ -106,7 +106,7 @@ and likewise `plan_ichebyshev_transform`, `plan_dct2` and `plan_dct3` (these two
 array's elements aren't whole values (a `Vector{Float64}` holding `SVector{3, Float64}`
 values, for example). `ordering` and `flags` are as for single vectors
 ([`plan_chebyshev_transform`](@ref)). Made from a GPU array, or with `backend` a GPU backend,
-the plan is a [`GPUBatchedDCTPlan`](@ref) instead.
+the plan is a [`GPUBatchedDCTPlan`](@ref) instead (which also takes the keyword `onepass`).
 
 Apply it with `mul!(Y, p, X)`: segment `f` of the source `X` (its values for
 `plan_chebyshev_transform`, its coefficients for `plan_ichebyshev_transform`) is transformed
@@ -179,31 +179,32 @@ _output_lengths(p::AbstractBatchedDCTPlan{<:InverseKind}) = p.segments.N
 # Construction
 
 # `backend`: nothing for the CPU; a GPU backend (KernelAbstractions) for a GPUBatchedDCTPlan.
-# Made from an array, the plan runs where the array is.
+# Made from an array, the plan runs where the array is. `onepass` applies only on GPUs (as
+# `flags` and `ntasks` only on the CPU).
 plan_chebyshev_transform(X::AbstractVector, s::Segments; backend = _backend(X), kwargs...) =
     plan_chebyshev_transform(eltype(X), s; backend, kwargs...)
 plan_chebyshev_transform(::Type{V}, s::Segments; ordering::Symbol = :increasing,
                          flags::Integer = FFTW.MEASURE, ntasks::Integer = Threads.nthreads(),
-                         backend = nothing) where V =
-    _batched_plan(ValuesToCoefficients, V, s, _check_ordering(ordering), flags, ntasks, backend)
+                         backend = nothing, onepass::Bool = false) where V =
+    _batched_plan(ValuesToCoefficients, V, s, _check_ordering(ordering), flags, ntasks, backend, onepass)
 
 plan_ichebyshev_transform(C::AbstractVector, s::Segments; backend = _backend(C), kwargs...) =
     plan_ichebyshev_transform(eltype(C), s; backend, kwargs...)
 plan_ichebyshev_transform(::Type{V}, s::Segments; ordering::Symbol = :increasing,
                           flags::Integer = FFTW.MEASURE, ntasks::Integer = Threads.nthreads(),
-                          backend = nothing) where V =
-    _batched_plan(CoefficientsToValues, V, s, _check_ordering(ordering), flags, ntasks, backend)
+                          backend = nothing, onepass::Bool = false) where V =
+    _batched_plan(CoefficientsToValues, V, s, _check_ordering(ordering), flags, ntasks, backend, onepass)
 
 plan_dct2(X::AbstractVector, s::Segments; backend = _backend(X), kwargs...) =
     plan_dct2(eltype(X), s; backend, kwargs...)
 plan_dct2(::Type{V}, s::Segments; flags::Integer = FFTW.MEASURE, ntasks::Integer = Threads.nthreads(),
-          backend = nothing) where V =
-    _batched_plan(DCT2, V, _check_square(s), :none, flags, ntasks, backend)
+          backend = nothing, onepass::Bool = false) where V =
+    _batched_plan(DCT2, V, _check_square(s), :none, flags, ntasks, backend, onepass)
 plan_dct3(X::AbstractVector, s::Segments; backend = _backend(X), kwargs...) =
     plan_dct3(eltype(X), s; backend, kwargs...)
 plan_dct3(::Type{V}, s::Segments; flags::Integer = FFTW.MEASURE, ntasks::Integer = Threads.nthreads(),
-          backend = nothing) where V =
-    _batched_plan(DCT3, V, _check_square(s), :none, flags, ntasks, backend)
+          backend = nothing, onepass::Bool = false) where V =
+    _batched_plan(DCT3, V, _check_square(s), :none, flags, ntasks, backend, onepass)
 
 function _check_square(s::Segments)
     s.n == s.N || throw(ArgumentError("the orthonormal DCTs keep every coefficient: n must equal N for every segment"))
@@ -211,9 +212,9 @@ function _check_square(s::Segments)
 end
 
 function _batched_plan(::Type{K}, ::Type{V}, s::Segments, ordering::Symbol, flags::Integer,
-                       ntasks::Integer, backend) where {K, V}
+                       ntasks::Integer, backend, onepass::Bool) where {K, V}
     T, M = _check_value_type(V)
-    backend === nothing || return _gpu_batched_plan(backend, K, T, Val(M), s, ordering)
+    backend === nothing || return _gpu_batched_plan(backend, K, T, Val(M), s, ordering, onepass)
     ntasks >= 1 || throw(ArgumentError("ntasks must be ≥ 1, got $ntasks"))
     return _batched_plan(K, T, Val(M), s, ordering, UInt32(flags), Int(ntasks))
 end

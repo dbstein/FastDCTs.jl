@@ -90,6 +90,14 @@ mul!(ud, p, Xd)                                    # queued on the task's stream
   the task, the call is still queued on its stream like any other. With few segments the GPU
   was otherwise mostly idle: on an RTX A6000, an H100 and an RTX PRO 6000, calls with 10² to
   10³ segments became 1.1–2.1× faster, with 10⁴ segments 1.0–1.6×, and with 10⁵ 1.0–1.2×.
+- With `onepass = true` (`plan_chebyshev_transform(Xd, s; onepass = true)`), sizes N that are
+  powers of two (from 4 up, while a segment's values fit in a little under 32 KiB) go through
+  one kernel of this package's own instead, all of them in one launch; the other sizes still
+  go through FFTL. It pays for small batches in several sizes, where FFTL's launch per size
+  dominates: on an Apple M3 Max (Metal), with up to 10³ segments of `SVector{3, Float32}` values
+  in four sizes, calls were 1.8–3.2× faster; for CUDA GPUs see [Benchmarks](#benchmarks). For
+  large batches FFTL is about as fast or faster for most value types. The kernel compiles once
+  per value type and kind, and not again for new numbers of segments.
 - FFTL compiles kernels for each size and shape of its workgroups. On an RTX A6000, for a batch
   of four sizes, the first GPU plan took 15–18 s in a session and its first call 7 s; the next
   plan took 6 s more, once, as FFTL recompiles its planner (its release does too). A new
@@ -197,6 +205,24 @@ sizes (as if the values were already laid out for FFTL), for 10⁵ fibers:
 | | | H100 | 2.01 ms | 1.93 ms |
 | | | RTX PRO 6000 | 6.68 ms | 6.05 ms |
 
+FFTL (the default) against the one-pass kernel (`onepass = true`), N from 32, 64, 128 and 256:
+the time of each, and how many times faster the one-pass kernel is.
+
+| fibers | values | RTX A6000 | H100 | RTX PRO 6000 Blackwell |
+|---:|:---|---:|---:|---:|
+| 10² | `SVector{3, Float64}` | 35.1 → 17.0 µs (2.1×) | 31.7 → 14.3 µs (2.2×) | 37.5 → 20.0 µs (1.9×) |
+| 10³ | | 54.6 → 50.2 µs (1.1×) | 33.4 → 18.6 µs (1.8×) | 42.2 → 28.8 µs (1.5×) |
+| 10⁴ | | 310 → 353 µs (0.9×) | 98.5 → 68.2 µs (1.4×) | 119 → 150 µs (0.8×) |
+| 10⁵ | | 2.98 → 3.35 ms (0.9×) | 691 → 568 µs (1.2×) | 1.24 → 1.32 ms (0.9×) |
+| 10² | `SVector{3, Float32}` | 26.3 → 12.0 µs (2.2×) | 29.6 → 15.7 µs (1.9×) | 31.2 → 16.3 µs (1.9×) |
+| 10³ | | 28.3 → 15.4 µs (1.8×) | 30.1 → 17.8 µs (1.7×) | 32.6 → 17.0 µs (1.9×) |
+| 10⁴ | | 76.3 → 64.6 µs (1.2×) | 47.4 → 46.7 µs (1.0×) | 41.7 → 29.8 µs (1.4×) |
+| 10⁵ | | 593 → 577 µs (1.0×) | 331 → 358 µs (0.9×) | 391 → 357 µs (1.1×) |
+| 10² | `SVector{3, Dual{4, Float64}}` | 48.5 → 45.5 µs (1.1×) | 33.3 → 21.1 µs (1.6×) | 48.6 → 41.9 µs (1.2×) |
+| 10³ | | 185 → 215 µs (0.9×) | 36.3 → 40.2 µs (0.9×) | 75.9 → 86.2 µs (0.9×) |
+| 10⁴ | | 1.58 → 1.81 ms (0.9×) | 218 → 258 µs (0.8×) | 701 → 771 µs (0.9×) |
+| 10⁵ | | 13.5 → 15.4 ms (0.9×) | 1.89 → 2.44 ms (0.8×) | 5.00 → 5.68 ms (0.9×) |
+
 - On 16 cores (two sockets) the workstation is 3.5–10× faster than on one. On a single-socket
   Xeon 6960P, an earlier version was 4.5–14× faster on 18 cores than on one, most for the
   largest batches.
@@ -212,6 +238,16 @@ sizes (as if the values were already laid out for FFTL), for 10⁵ fibers:
   PRO 6000).
 - In `Float64` and with Duals the RTX PRO 6000 is 1.2–3.8× slower than the H100, consistent
   with its low FP64 throughput.
+- The one-pass kernel is faster for 10² fibers on all three GPUs: 1.9–2.2× with 3 floats per
+  value, 1.1–1.6× with Duals. For 10³ fibers it is 1.7–1.9× faster in `Float32` and 1.1–1.8×
+  in `Float64`, but FFTL is 1.1–1.2× faster with Duals. From 10⁴ fibers FFTL is about as fast
+  or faster (up to 1.3×), except in `Float64` on the H100 (one pass 1.2–1.4× faster) and in
+  `Float32` at 10⁴ fibers on the RTX A6000 and the RTX PRO 6000 (1.2× and 1.4×).
+- On an Apple M3 Max (Metal, measured on the Mac with the same code, `Float32` only), FFTL's
+  launches for the sizes run one after another, and the one-pass kernel gains more: FFTL took
+  2.1–3.2× its time for 10² fibers and 1.8–2.9× for 10³ (`SVector{3, Float32}`, each call
+  synchronized), 0.9–1.5× for 10⁴ and 1.04–1.12× for 10⁵; with `SVector{3, Dual{4, Float32}}`,
+  1.8–2.1× for 10² fibers and about the same (0.9–1.2×) from 10⁴ on.
 
 ## Tests
 

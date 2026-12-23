@@ -1,7 +1,8 @@
 # The README's benchmarks: single transforms on one CPU thread, and batches of fibers on the
 # CPU (one thread and all of them) and, when CUDA works, on the GPU, where FFTL's DCTs reading
-# and writing the segments in place are also compared with FFTL's DCTs of plain arrays. From the
-# package directory, with one thread per core:
+# and writing the segments in place are also compared with FFTL's DCTs of plain arrays, and
+# with the one-pass kernel (onepass = true). From the package directory, with one thread per
+# core:
 #
 #     julia --project=benchmark -e 'using Pkg; Pkg.instantiate()'     # once
 #     julia --project=benchmark -t <cores> benchmark/run.jl
@@ -147,6 +148,30 @@ function inplace_vs_plain(sizes; fibers = 10^5)
     end
 end
 
+# On the GPU, for N that are powers of two: the default plans (FFTL) against plans made with
+# onepass = true (the one-pass kernel), from small batches to large. The same batches as the
+# tables' (and for 10² fibers, made the same way).
+function onepass_vs_fftl(sizes; fibers = (10^2, 10^3, 10^4, 10^5))
+    println("| fibers | values | FFTL (default) | one pass | FFTL / one pass |")
+    println("|---:|:---|---:|---:|---:|")
+    for T in (Float64, Float32, Dual4{Float64}), F in fibers
+        V = SVector{3, T}
+        s, X, C = batch(T, F, sizes)
+        Xd, Cd, Co = CuArray(X), CuArray(C), CuArray(C)
+        q = plan_chebyshev_transform(Xd, s)
+        r = plan_chebyshev_transform(Xd, s; onepass = true)
+        CUDA.@sync mul!(Cd, q, Xd)                            # (compiles)
+        CUDA.@sync mul!(Co, r, Xd)
+        check(Co, Cd, T, "the one-pass kernel and FFTL differ")
+        t1 = seconds(@be CUDA.@sync(mul!($Cd, $q, $Xd)) seconds = 1)
+        t2 = seconds(@be CUDA.@sync(mul!($Co, $r, $Xd)) seconds = 1)
+        println("| ", F, " | `", typename(V), "` | ", timestr(t1), " | ", timestr(t2), " | ",
+                Printf.format(Printf.Format("%.1f"), t1 / t2), "× |")
+        Xd = Cd = Co = q = r = nothing
+        GC.gc(); CUDA.reclaim()
+    end
+end
+
 # the bandwidth of a plain copy on the GPU (read and write), for comparison
 function copy_bandwidth()
     a = CUDA.rand(Float64, 10^8)
@@ -172,4 +197,6 @@ if CUDA.functional()
         println("\nOn the GPU, $(10^5) fibers with N from $(sizes): FFTL in place against FFTL's DCTs alone:\n")
         inplace_vs_plain(sizes)
     end
+    println("\nOn the GPU, fibers with N from $(POWERS_OF_TWO): FFTL (the default) against the one-pass kernel (`onepass = true`):\n")
+    onepass_vs_fftl(POWERS_OF_TWO)
 end
