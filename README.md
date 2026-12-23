@@ -153,14 +153,15 @@ mul!(ud, p, Xd)                                    # queued on the task's stream
 Values → coefficients for a batch of 10⁵ segments, with `N` from 32, 64, 128 and 256 (120 on
 average), median times:
 
-| values | CPU, 1 core | CPU, 16 cores | RTX A6000 | H100 | RTX PRO 6000 Blackwell |
-|:--|--:|--:|--:|--:|--:|
-| `SVector{3, Float64}` | 144 ms | 27.9 ms | 3.02 ms | 692 µs | 1.24 ms |
-| `SVector{3, Float32}` | 119 ms | 16.3 ms | 609 µs | 329 µs | 429 µs |
-| `SVector{3, Dual{4, Float64}}` | 604 ms | 167 ms | 13.4 ms | 1.87 ms | 5.02 ms |
+| values | CPU, 1 core | CPU, 16 cores | RTX A6000 | H100 | RTX PRO 6000 Blackwell | Apple M3 Max |
+|:--|--:|--:|--:|--:|--:|--:|
+| `SVector{3, Float64}` | 144 ms | 27.9 ms | 3.02 ms | 692 µs | 1.24 ms | — |
+| `SVector{3, Float32}` | 119 ms | 16.3 ms | 609 µs | 329 µs | 429 µs | 1.41 ms |
+| `SVector{3, Dual{4, Float64}}` | 604 ms | 167 ms | 13.4 ms | 1.87 ms | 5.02 ms | — |
 
-The CPU is two Intel Xeon Gold 6244 (16 cores in all), with Julia 1.12.6. Batches of other
-sizes (`N` from 48, 96, 160 and 224) took 0.7–1.4× these times.
+The CPU is two Intel Xeon Gold 6244 (16 cores in all), with Julia 1.12.6. The Apple M3 Max
+column is its GPU, through Metal, which has no `Float64`. Batches of other sizes (`N` from 48,
+96, 160 and 224) took 0.7–1.4× these times.
 [benchmark/README.md](benchmark/README.md) has the full results (single vectors, smaller
 batches, other sizes, the one-pass kernel) and how to reproduce them.
 

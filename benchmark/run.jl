@@ -1,11 +1,18 @@
 # The README's benchmarks: single transforms on one CPU thread, and batches of fibers on the
-# CPU (one thread and all of them) and, when CUDA works, on the GPU, where FFTL's DCTs reading
-# and writing the segments in place are also compared with FFTL's DCTs of plain arrays, and
-# with the one-pass kernel (onepass = true). From the package directory, with one thread per
-# core:
+# CPU (one thread and all of them) and, when CUDA or Metal works, on the GPU, where FFTL's DCTs
+# reading and writing the segments in place are also compared with FFTL's DCTs of plain arrays,
+# and with the one-pass kernel (onepass = true). From the package directory, with one thread
+# per core:
 #
 #     julia --project=benchmark -e 'using Pkg; Pkg.instantiate()'     # once
 #     julia --project=benchmark -t <cores> benchmark/run.jl
+#
+# On a Mac, with Metal in place of CUDA and one thread per performance core
+# (`sysctl -n hw.perflevel0.physicalcpu`). Metal has no Float64: only the Float32 batches run
+# on its GPU.
+#
+#     julia --project=benchmark/metal -e 'using Pkg; Pkg.instantiate()'     # once
+#     julia --project=benchmark/metal -t <performance cores> benchmark/run.jl
 #
 # `benchmark/run.jl gpu` times only the GPU (the same batches), for a GPU on another machine.
 #
@@ -13,8 +20,37 @@
 # FFTW.MEASURE, and so is FFTW's own DCT-II they are compared with.
 
 using FastDCTs, LinearAlgebra, StaticArrays, ForwardDiff, FFTW, Chairmarks, Statistics, Printf, Random
-using CUDA
-import FFTL
+import FFTL, TOML
+
+# The GPU's package: CUDA, or Metal, whichever the active environment has.
+if haskey(TOML.parsefile(Base.active_project())["deps"], "CUDA")
+    using CUDA
+else
+    using Metal
+end
+@static if @isdefined CUDA
+    const GPU_PACKAGE = "CUDA.jl"
+    gpu_functional() = CUDA.functional()
+    gpu_name() = CUDA.name(CUDA.device())
+    const DeviceArray = CuArray
+    const var"@gpu_sync" = CUDA.var"@sync"
+    gpu_free() = CUDA.reclaim()
+    gpu_supports(::Type) = true
+    device_rand(::Type{F}, dims) where F = CUDA.rand(F, dims)
+    device_zeros(::Type{F}, dims) where F = CUDA.zeros(F, dims)
+    const COPY_FLOAT = Float64
+else
+    const GPU_PACKAGE = "Metal.jl"
+    gpu_functional() = Metal.functional()
+    gpu_name() = String(Metal.device().name)
+    const DeviceArray = MtlArray
+    const var"@gpu_sync" = Metal.var"@sync"
+    gpu_free() = nothing                                    # (no pool: GC.gc() frees the arrays)
+    gpu_supports(::Type{T}) where T = basefloat(T) !== Float64    # Metal has no Float64
+    device_rand(::Type{F}, dims) where F = Metal.rand(F, dims)
+    device_zeros(::Type{F}, dims) where F = Metal.zeros(F, dims)
+    const COPY_FLOAT = Float32
+end
 
 const Dual4{T} = ForwardDiff.Dual{Nothing, T, 4}
 
@@ -79,7 +115,7 @@ function batch(::Type{T}, fibers, sizes) where T
 end
 
 # (cpu = false: the GPU's column only)
-function batches(sizes; fibers = (10^3, 10^4, 10^5), cpu = true, gpu = CUDA.functional())
+function batches(sizes; fibers = (10^3, 10^4, 10^5), cpu = true, gpu = gpu_functional())
     threads = Threads.nthreads()
     columns = ["fibers", "values"]
     cpu && append!(columns, ["CPU, 1 thread", "CPU, $threads threads"])
@@ -98,20 +134,26 @@ function batches(sizes; fibers = (10^3, 10^4, 10^5), cpu = true, gpu = CUDA.func
         else
             mul!(C, plan_chebyshev_transform(V, s; ntasks = threads), X)    # (for the check below)
         end
-        if gpu
-            Xd, Cd = CuArray(X), CuArray(C)
+        if gpu && gpu_supports(T)
+            Xd, Cd = DeviceArray(X), DeviceArray(C)
             q = plan_chebyshev_transform(Xd, s)
-            CUDA.@sync mul!(Cd, q, Xd)                        # compiles FFTL's kernels
-            t = seconds(@be CUDA.@sync(mul!($Cd, $q, $Xd)) seconds = 1)
+            @gpu_sync mul!(Cd, q, Xd)                         # compiles FFTL's kernels
+            t = seconds(@be @gpu_sync(mul!($Cd, $q, $Xd)) seconds = 1)
             # (C holds the CPU's coefficients: the GPU's agree to rounding)
-            check(Cd, CuArray(C), T, "GPU and CPU differ")
+            check(Cd, DeviceArray(C), T, "GPU and CPU differ")
             push!(row, timestr(t))
-            cpu && push!(row, string(round(Int, times[2] / t), "×"))
+            if cpu
+                ratio = times[2] / t                          # (two digits below 1×)
+                push!(row, string(ratio < 1 ? round(ratio; sigdigits = 2) : round(Int, ratio), "×"))
+            end
             Xd = Cd = q = nothing
+        elseif gpu
+            push!(row, "—")
+            cpu && push!(row, "—")
         end
         println("| ", join(row, " | "), " |")
         X = C = nothing
-        GC.gc(); gpu && CUDA.reclaim()
+        GC.gc(); gpu && gpu_free()
     end
 end
 
@@ -129,22 +171,23 @@ function inplace_vs_plain(sizes; fibers = 10^5)
     println("| values | in place | FFTL's DCTs alone | in place / alone |")
     println("|:---|---:|---:|---:|")
     for T in (Float64, Float32, Dual4{Float64})
+        gpu_supports(T) || continue
         V = SVector{3, T}
         F = basefloat(T)
         s, X, C = batch(T, fibers, sizes)
-        Xd, Cd = CuArray(X), CuArray(C)
+        Xd, Cd = DeviceArray(X), DeviceArray(C)
         q = plan_chebyshev_transform(Xd, s)
-        CUDA.@sync mul!(Cd, q, Xd)                            # (compiles)
-        plain = [(CUDA.rand(F, size(c.fft)), CUDA.zeros(F, size(c.fft)), c.fft) for c in q.exec.fftl]
-        # (side by side on the plan's streams, as the plan runs them)
-        fftl_dcts() = CUDA.@sync FastDCTs._run_classes(i -> mul!(plain[i][2], plain[i][3], plain[i][1]),
-                                                       q.exec.streams, length(plain))
-        t1 = seconds(@be CUDA.@sync(mul!($Cd, $q, $Xd)) seconds = 1)
+        @gpu_sync mul!(Cd, q, Xd)                             # (compiles)
+        plain = [(device_rand(F, size(c.fft)), device_zeros(F, size(c.fft)), c.fft) for c in q.exec.fftl]
+        # (side by side on the plan's streams, as the plan runs them; no one-pass kernel)
+        fftl_dcts() = @gpu_sync FastDCTs._run_classes(i -> mul!(plain[i][2], plain[i][3], plain[i][1]),
+                                                      () -> nothing, q.exec.streams, length(plain))
+        t1 = seconds(@be @gpu_sync(mul!($Cd, $q, $Xd)) seconds = 1)
         t2 = seconds(@be fftl_dcts() seconds = 1)
         println("| `", typename(V), "` | ", timestr(t1), " | ", timestr(t2), " | ",
                 Printf.format(Printf.Format("%.1f"), t1 / t2), "× |")
         Xd = Cd = q = plain = nothing
-        GC.gc(); CUDA.reclaim()
+        GC.gc(); gpu_free()
     end
 end
 
@@ -155,35 +198,36 @@ function onepass_vs_fftl(sizes; fibers = (10^2, 10^3, 10^4, 10^5))
     println("| fibers | values | FFTL (default) | one pass | FFTL / one pass |")
     println("|---:|:---|---:|---:|---:|")
     for T in (Float64, Float32, Dual4{Float64}), F in fibers
+        gpu_supports(T) || continue
         V = SVector{3, T}
         s, X, C = batch(T, F, sizes)
-        Xd, Cd, Co = CuArray(X), CuArray(C), CuArray(C)
+        Xd, Cd, Co = DeviceArray(X), DeviceArray(C), DeviceArray(C)
         q = plan_chebyshev_transform(Xd, s)
         r = plan_chebyshev_transform(Xd, s; onepass = true)
-        CUDA.@sync mul!(Cd, q, Xd)                            # (compiles)
-        CUDA.@sync mul!(Co, r, Xd)
+        @gpu_sync mul!(Cd, q, Xd)                             # (compiles)
+        @gpu_sync mul!(Co, r, Xd)
         check(Co, Cd, T, "the one-pass kernel and FFTL differ")
-        t1 = seconds(@be CUDA.@sync(mul!($Cd, $q, $Xd)) seconds = 1)
-        t2 = seconds(@be CUDA.@sync(mul!($Co, $r, $Xd)) seconds = 1)
+        t1 = seconds(@be @gpu_sync(mul!($Cd, $q, $Xd)) seconds = 1)
+        t2 = seconds(@be @gpu_sync(mul!($Co, $r, $Xd)) seconds = 1)
         println("| ", F, " | `", typename(V), "` | ", timestr(t1), " | ", timestr(t2), " | ",
                 Printf.format(Printf.Format("%.1f"), t1 / t2), "× |")
         Xd = Cd = Co = q = r = nothing
-        GC.gc(); CUDA.reclaim()
+        GC.gc(); gpu_free()
     end
 end
 
 # the bandwidth of a plain copy on the GPU (read and write), for comparison
 function copy_bandwidth()
-    a = CUDA.rand(Float64, 10^8)
+    a = device_rand(COPY_FLOAT, 10^8)
     b = similar(a)
-    return round(Int, 2sizeof(a) / seconds(@be CUDA.@sync(copyto!($b, $a)) seconds = 1) / 1e9)
+    return round(Int, 2sizeof(a) / seconds(@be @gpu_sync(copyto!($b, $a)) seconds = 1) / 1e9)
 end
 
 const GPU_ONLY = "gpu" in ARGS
-GPU_ONLY && !CUDA.functional() && error("`gpu`, but CUDA.jl finds no usable GPU")
+GPU_ONLY && !gpu_functional() && error("`gpu`, but $GPU_PACKAGE finds no usable GPU")
 Random.seed!(1)
 println("CPU: ", Sys.cpu_info()[1].model, ", ", Threads.nthreads(), " threads; Julia ", VERSION)
-CUDA.functional() && println("GPU: ", CUDA.name(CUDA.device()), "; a plain copy moves ", copy_bandwidth(), " GB/s")
+gpu_functional() && println("GPU: ", gpu_name(), "; a plain copy moves ", copy_bandwidth(), " GB/s")
 if !GPU_ONLY
     println("\nValues → coefficients, one vector, one thread:\n")
     single_transforms()
@@ -192,7 +236,7 @@ for sizes in (POWERS_OF_TWO, OTHER_SIZES)
     println("\nValues → coefficients, batches of fibers with N from $(sizes) (N coefficients each):\n")
     batches(sizes; cpu = !GPU_ONLY)
 end
-if CUDA.functional()
+if gpu_functional()
     for sizes in (POWERS_OF_TWO, OTHER_SIZES)
         println("\nOn the GPU, $(10^5) fibers with N from $(sizes): FFTL in place against FFTL's DCTs alone:\n")
         inplace_vs_plain(sizes)
