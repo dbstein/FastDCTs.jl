@@ -1,6 +1,7 @@
 # The README's benchmarks: single transforms on one CPU thread, and batches of fibers on the
-# CPU (one thread and all of them) and, when CUDA works, on the GPU, where the one-pass kernel
-# is also compared with FFTL. From the package directory, with one thread per core:
+# CPU (one thread and all of them) and, when CUDA works, on the GPU, where FFTL's DCTs reading
+# and writing the segments in place are also compared with FFTL's DCTs of plain arrays. From the
+# package directory, with one thread per core:
 #
 #     julia --project=benchmark -e 'using Pkg; Pkg.instantiate()'     # once
 #     julia --project=benchmark -t <cores> benchmark/run.jl
@@ -64,10 +65,9 @@ end
 
 # A batch stored as JellySim stores fibers: the values of all fibers in one vector of
 # SVector{3}s, their coefficients in one vector of floats (or Duals), fiber after fiber; each
-# fiber has N values, N drawn from `sizes`, and N coefficients. On GPUs, powers of two go
-# through the one-pass kernel and other sizes through FFTL: the batches are timed with both,
-# the other sizes chosen with small prime factors and about the same average. (The same
-# fibers for the same number of them, in every run.)
+# fiber has N values, N drawn from `sizes`, and N coefficients: powers of two, and other sizes
+# with small prime factors and about the same average. (The same fibers for the same number of
+# them, in every run.)
 const POWERS_OF_TWO = (32, 64, 128, 256)
 const OTHER_SIZES = (48, 96, 160, 224)
 function batch(::Type{T}, fibers, sizes) where T
@@ -121,34 +121,28 @@ function check(a, b, ::Type{T}, message) where T
     error < 1e-4 || @warn message T error
 end
 
-# On the GPU, for N that are powers of two: the one-pass kernel against FFTL's path (FFTL's
-# real DCTs reading and writing the segments in place, one per size), and against FFTL's DCTs
-# of plain arrays of the same sizes, as if the values were already in FFTL's layout. The same
-# batches as the tables'.
-function onepass_vs_fftl(sizes; fibers = 10^5)
-    println("| values | one pass | through FFTL | FFTL's DCTs alone | one pass vs through FFTL |")
-    println("|:---|---:|---:|---:|---:|")
+# On the GPU: the batches through FFTL in place (FFTL's real DCTs, one per size, reading and
+# writing the segments), against FFTL's DCTs of plain arrays of the same sizes, as if the values
+# were already in FFTL's layout. The same batches as the tables'.
+function inplace_vs_plain(sizes; fibers = 10^5)
+    println("| values | in place | FFTL's DCTs alone | in place / alone |")
+    println("|:---|---:|---:|---:|")
     for T in (Float64, Float32, Dual4{Float64})
         V = SVector{3, T}
         F = basefloat(T)
         s, X, C = batch(T, fibers, sizes)
-        Xd, Cd, Cf = CuArray(X), CuArray(C), CuArray(C)
+        Xd, Cd = CuArray(X), CuArray(C)
         q = plan_chebyshev_transform(Xd, s)
-        r = FastDCTs._gpu_batched_plan(CUDABackend(), FastDCTs.ValuesToCoefficients, F, Val(sizeof(V) ÷ sizeof(F)),
-                                       s, :increasing; onepass = false)
         CUDA.@sync mul!(Cd, q, Xd)                            # (compiles)
-        CUDA.@sync mul!(Cf, r, Xd)
-        check(Cd, Cf, T, "the one-pass kernel and FFTL differ")
-        plain = [(CUDA.rand(F, size(c.fft)), CUDA.zeros(F, size(c.fft)), c.fft) for c in r.exec.fftl]
-        fftl_dcts() = CUDA.@sync for (a, b, fft) in plain
-            mul!(b, fft, a)
-        end
+        plain = [(CUDA.rand(F, size(c.fft)), CUDA.zeros(F, size(c.fft)), c.fft) for c in q.exec.fftl]
+        # (side by side on the plan's streams, as the plan runs them)
+        fftl_dcts() = CUDA.@sync FastDCTs._run_classes(i -> mul!(plain[i][2], plain[i][3], plain[i][1]),
+                                                       q.exec.streams, length(plain))
         t1 = seconds(@be CUDA.@sync(mul!($Cd, $q, $Xd)) seconds = 1)
-        t2 = seconds(@be CUDA.@sync(mul!($Cf, $r, $Xd)) seconds = 1)
-        t3 = seconds(@be fftl_dcts() seconds = 1)
-        println("| `", typename(V), "` | ", timestr(t1), " | ", timestr(t2), " | ", timestr(t3), " | ",
-                Printf.format(Printf.Format("%.1f"), t2 / t1), "× |")
-        Xd = Cd = Cf = q = r = plain = nothing
+        t2 = seconds(@be fftl_dcts() seconds = 1)
+        println("| `", typename(V), "` | ", timestr(t1), " | ", timestr(t2), " | ",
+                Printf.format(Printf.Format("%.1f"), t1 / t2), "× |")
+        Xd = Cd = q = plain = nothing
         GC.gc(); CUDA.reclaim()
     end
 end
@@ -174,6 +168,8 @@ for sizes in (POWERS_OF_TWO, OTHER_SIZES)
     batches(sizes; cpu = !GPU_ONLY)
 end
 if CUDA.functional()
-    println("\nOn the GPU, $(10^5) fibers with N from $(POWERS_OF_TWO): the one-pass kernel against FFTL:\n")
-    onepass_vs_fftl(POWERS_OF_TWO)
+    for sizes in (POWERS_OF_TWO, OTHER_SIZES)
+        println("\nOn the GPU, $(10^5) fibers with N from $(sizes): FFTL in place against FFTL's DCTs alone:\n")
+        inplace_vs_plain(sizes)
+    end
 end

@@ -4,11 +4,10 @@
 # (GPU arrays in CPU memory, run through the same kernels) when asked to; test/cuda and
 # test/metal with real GPUs. Needs FFTL loaded, and test_utils.jl.
 #
-# Sizes N that are powers of two go through one kernel, the others through FFTL, which compiles
-# its kernels on first use: about 20 s once, then 0.3-1 s for each new shape of matrix it
-# transforms, (number of segments of a size × floats per value) × N. `thorough = false` is one
-# value type on a few shapes, all reused (about 50 s on JLArrays, nearly all compiling); the GPU
-# runs are thorough.
+# Every size goes through FFTL, which compiles its kernels on first use: about 20 s once, then
+# 1–3 s for each new size and shape of its workgroups. `thorough = false` is one value type on
+# a few shapes, all reused (about 50 s on JLArrays, nearly all compiling); the GPU runs are
+# thorough (about 8 minutes on an RTX A6000).
 
 # The largest difference between the floats of a and b, relative to the largest float of b.
 relative_error(a, b) = maximum(abs, flat(a) - flat(b)) / max(1, maximum(abs, flat(b)))
@@ -17,9 +16,8 @@ tolerance(::Type{Float32}) = 2e-6
 
 function test_gpu_batches(AT; floats = (Float64, Float32), thorough = true)
     backend = FastDCTs._backend(AT(zeros(Float32, 1)))
-    # (N = 2, 4, 8, 16, 32, 64, 128: the FFT of the one-pass kernel without stages, with one
-    # radix-2 stage, one radix-2² pass, both, two passes, both again, three passes; 50 segments
-    # of N = 32: a class over several of its tiles, for every value type)
+    # (N = 1, 2, 5, 7, 33: FFTL's DCTs in several kernels, the others in one; n < N and n = N;
+    # 50 segments of N = 32: a class FFTL pads to more segments, for every value type)
     many = fill((32, 20), 50)
     sizes = thorough ? [(1, 1), (2, 2), (2, 1), (4, 3), (8, 8), (5, 3), (16, 16), (16, 9), (16, 16), (33, 20),
                         (64, 64), (64, 1), (64, 64), (7, 7), (128, 100), many...] :
@@ -47,7 +45,7 @@ function test_gpu_batches(AT; floats = (Float64, Float32), thorough = true)
             p = plan_chebyshev_transform(V, s; ordering, ntasks = 1)
             q = plan_chebyshev_transform(V, s; ordering, backend)
             @test q isa FastDCTs.GPUBatchedDCTPlan
-            @test q.exec.onepass_tiles > length(unique(N for N in s.N if ispow2(N) && N > 1))
+            @test length(q.exec.fftl) == length(unique(zip(s.N, s.n)))
             @test typeof(inv(q)) === typeof(plan_ichebyshev_transform(V, s; ordering, backend))
             Cp = mul!(copy(C), p, X)
             Cd = AT(C)
@@ -61,34 +59,16 @@ function test_gpu_batches(AT; floats = (Float64, Float32), thorough = true)
             @test relative_error(Array(Xd), Xp) < tol
         end
 
-        # One-pass tiles grown to hold N = 1024 (with N = 8 in the same tiles), and past local
-        # memory, FFTL for N = 1024
-        @testset "one pass at the local-memory limit, $V" for V in (thorough ? (SVector{3, T}, SVector{3, DualT}) : ())
+        # A large N (with a small one)
+        @testset "N = 1024, $V" for V in (thorough ? (SVector{3, T}, SVector{3, DualT}) : ())
             s, Lx, Lc = random_segments([(1024, 700), (8, 5)])
             X, C = myrand(V, Lx), myrand(V, Lc)
             q = plan_chebyshev_transform(V, s; backend)
-            @test !isempty(q.exec.fftl) == (sizeof(V) * 1024 > 32768)
             Cd = AT(C)
             mul!(Cd, q, AT(X))
             @test relative_error(Array(Cd), mul!(copy(C), plan_chebyshev_transform(V, s; ntasks = 1), X)) < tol
             Xd = AT(X)
             mul!(Xd, inv(q), Cd)
-            @test relative_error(Array(Xd), mul!(copy(X), plan_ichebyshev_transform(V, s; ntasks = 1), Array(Cd))) < tol
-        end
-
-        # Powers of two through FFTL as well (onepass = false: as benchmark/run.jl compares them)
-        @testset "powers of two through FFTL, $V" for V in (thorough ? (SVector{3, T},) : ())
-            s, Lx, Lc = random_segments([(4, 3), (16, 16), (64, 40), (16, 16)])
-            X, C = myrand(V, Lx), myrand(V, Lc)
-            M = sizeof(V) ÷ sizeof(T)
-            fftl(K) = FastDCTs._gpu_batched_plan(backend, K, T, Val(M), s, :increasing; onepass = false)
-            q = fftl(FastDCTs.ValuesToCoefficients)
-            @test q.exec.onepass_tiles == 0
-            Cd = AT(C)
-            mul!(Cd, q, AT(X))
-            @test relative_error(Array(Cd), mul!(copy(C), plan_chebyshev_transform(V, s; ntasks = 1), X)) < tol
-            Xd = AT(X)
-            mul!(Xd, fftl(FastDCTs.CoefficientsToValues), Cd)
             @test relative_error(Array(Xd), mul!(copy(X), plan_ichebyshev_transform(V, s; ntasks = 1), Array(Cd))) < tol
         end
 

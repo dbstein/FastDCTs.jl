@@ -22,9 +22,19 @@ Metal not yet) are implemented; the rest is a proposal.
   kernels for a new shape (up to about 1 s). JellySim's fiber counts do change during a run,
   but it already limits how often it rebuilds its operators. If it turns out to matter: round
   each class's number of rows up to a few sizes (say powers of 2^(1/4), at most 19% extra
-  work), padding with unused rows, so that nearby counts share kernels.
+  work), padding with unused rows, so that nearby counts share kernels. (Later: counts are
+  rounded up by at most 1/8, and FFTL's kernels serve every count of the same workgroup shape;
+  see Ideas for later.)
 - `Pkg.test()` stays under a minute; the GPU tests on JLArrays (`"gpu"`) and Aqua.jl's checks
   (`"aqua"`) run on request, and in CI.
+- GPUs transform every size with FFTL (2026-12-22). The one-pass kernel for powers of two (about
+  450 lines, with its bank-conflict-free local-memory layout) went: FFTL in place came within
+  1.0–1.6× of it either way on an RTX A6000, an H100 and an RTX PRO 6000 (it stayed faster with
+  few segments, 1.1–2.2× at 10², and in `Float64` on the H100; FFTL was faster for wide values,
+  up to 2.4×), FFTL runs on every GPU, its improvements come for free, and one path is easier
+  to maintain and to optimize. Its measurements are below (Ideas for later), and its code is in
+  the history before this change. Pending: the same comparison on Metal (M3 Max), where the
+  one-pass kernel had been written because FFTL was slow, before FFTL's item hooks.
 
 ## What the measurements imply
 

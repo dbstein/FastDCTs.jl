@@ -17,17 +17,14 @@ and likewise `plan_ichebyshev_transform`, `plan_dct2` and `plan_dct3`. Needs FFT
 Apply it with `mul!(Y, p, X)`, as a `BatchedDCTPlan`, where `X` and `Y` are GPU vectors on the
 plan's backend (or contiguous views of them). Differences from the CPU:
 - The call returns once the work is queued, on the task's stream, like other GPU operations.
-  On CUDA GPUs, sizes that go through FFTL (below) run on streams of the plan's own, side by
-  side, after the work queued before the call on the task's stream and before the work queued
-  after it.
+  On CUDA GPUs the batch's sizes run on streams of the plan's own, side by side, after the work
+  queued before the call on the task's stream and before the work queued after it.
 - FFTL's plans for some sizes hold scratch memory on the device, so a plan must not run on
   two streams at once (from two tasks, for example). Make one plan per stream.
-- Sizes N that are powers of two, from 4 up, are transformed in one kernel, in the GPU's
-  local memory (if a segment's values fit in a little under 32 KiB). The others go through
-  FFTL's real DCTs (one per size of the batch), which read the segments and write the results
-  in place; on CUDA GPUs they need FFTL from the branch `array-hooks` of
-  github.com/dbstein/FFTL.jl until it is in a release. The results agree with the CPU's to
-  rounding (not bitwise).
+- The segments go through FFTL's real DCTs (one per size of the batch), which read the
+  segments and write the results in place; on CUDA GPUs this needs FFTL from the branch
+  `array-hooks` of github.com/dbstein/FFTL.jl until it is in a release. The results agree with
+  the CPU's to rounding (not bitwise).
 - `flags` and `ntasks` don't apply.
 
 Properties: `segments`, `ordering`, `backend`.
@@ -45,22 +42,18 @@ end
 # ext/FastDCTsFFTLExt.jl).
 _backend(::AbstractArray) = nothing
 
-# made in ext/FastDCTsFFTLExt.jl for KernelAbstractions GPU backends. (onepass = false: every
-# size through FFTL, for comparisons, in benchmark/run.jl and the tests.)
-_gpu_batched_plan(backend, ::Type{K}, ::Type{T}, ::Val{M}, s::Segments, ordering::Symbol;
-                  onepass::Bool = true) where {K, T, M} =
+# made in ext/FastDCTsFFTLExt.jl for KernelAbstractions GPU backends
+_gpu_batched_plan(backend, ::Type{K}, ::Type{T}, ::Val{M}, s::Segments, ordering::Symbol) where {K, T, M} =
     throw(ArgumentError("no batched transforms for the backend $backend: GPU backends need FFTL.jl " *
                         "and KernelAbstractions.jl (`using FFTL`, with the GPU's package); " *
                         "for the CPU, leave `backend` out"))
 
-# Running a GPU plan's work: the classes through FFTL (f(i) queues class i) and the one-pass
-# kernel (g()). By default all on the task's stream, one after another; with CUDA
-# (ext/FastDCTsCUDAExt.jl) each FFTL class on a stream of the plan's own, so that the small
-# kernels of small batches run side by side. `_class_streams` makes the plan's streams for n
-# classes, when there is more than one kernel to run (`more`).
-_class_streams(backend, n::Int, more::Bool) = nothing
-function _run_classes(f, g, ::Nothing, n::Int)
-    g()
+# Running a GPU plan's n classes (sizes), f(i) queueing class i: by default on the task's stream,
+# one after another; with CUDA (ext/FastDCTsCUDAExt.jl) each on a stream of the plan's own, so
+# that the small kernels of small batches run side by side. `_class_streams` makes the plan's
+# streams, for n ≥ 2 classes.
+_class_streams(backend, n::Int) = nothing
+function _run_classes(f, ::Nothing, n::Int)
     for i in 1:n
         f(i)
     end

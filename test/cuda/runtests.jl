@@ -24,7 +24,7 @@ include(joinpath(@__DIR__, "..", "gpu_batch_tests.jl"))
         p = plan_chebyshev_transform(V, s; ntasks = 1)
         q = plan_chebyshev_transform(V, s; backend = CUDABackend())
         @test q.exec.streams isa Base.get_extension(FastDCTs, :FastDCTsCUDAExt).ClassStreams
-        @test length(q.exec.fftl) == 4 && q.exec.onepass_tiles > 0
+        @test length(q.exec.fftl) == 5
         Cp = mul!(zeros(T, Lc), p, X)
         Xs = CuArray(X)
         for _ in 1:3
@@ -37,7 +37,7 @@ include(joinpath(@__DIR__, "..", "gpu_batch_tests.jl"))
         # from another task, on that task's stream
         Cd = fetch(Threads.@spawn (Cd = CUDA.zeros(T, Lc); mul!(Cd, q, Xs); Array(Cd)))
         @test relative_error(Cd, Cp) < tolerance(T)
-        # one class and no one-pass kernel: no streams
+        # one class: no streams
         s1, _, _ = random_segments(fill((48, 48), 10); rx = 1, rc = 3)
         @test plan_chebyshev_transform(V, s1; backend = CUDABackend()).exec.streams === nothing
     end
